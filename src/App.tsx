@@ -1704,8 +1704,22 @@ export default function App() {
                 });
               }}
               onDeleteProperty={async (id) => {
-                setProperties((prev) => prev.filter((p) => p.id !== id));
-                await runMutation(() => rentalApi.deleteProperty(id));
+                const nextProperties = properties.filter((p) => p.id !== id);
+                const nextUnitTypes = unitTypes.filter((ut) => ut.propertyId !== id);
+                setProperties(nextProperties);
+                setUnitTypes(nextUnitTypes);
+                setAnalytics(
+                  computeRealAnalytics(
+                    nextProperties,
+                    nextUnitTypes,
+                    tenants,
+                    payments,
+                    transactions,
+                    maintenanceItems,
+                    []
+                  )
+                );
+                await runMutation(() => rentalApi.deleteProperty(id), { awaitSync: true });
               }}
               onNavigate={handleSelectPage}
               globalSearch={globalSearch}

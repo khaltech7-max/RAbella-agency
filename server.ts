@@ -940,76 +940,9 @@ async function initPostgresDatabase() {
     await pg.exec(`
       INSERT INTO public.profiles (id, email, password_hash, full_name, role, job_title, assigned_property_name, account_status, avatar_bg)
       VALUES
-        ('1319d77b-3da7-4efd-aca1-b2426024e1ad', 'ochiengpeterson507@gmail.com', 'owner', 'Peterson Ochieng', 'owner', 'Super Admin (Owner)', 'All Properties', 'Active', '#D5F267'),
-        ('a119d77b-3da7-4efd-aca1-b2426024e102', 'ochiengpeterson33@gmail.com', 'owner', 'Peterson Ochieng', 'property_manager', 'Property Manager', 'All Properties', 'Active', '#D8F3E5'),
-        ('b219d77b-3da7-4efd-aca1-b2426024e103', 'nicolekavai@gmail.com', 'owner', 'Nicole Kavai', 'accountant', 'Accountant / Finance', 'All Properties', 'Active', '#D8F3E5'),
-        ('c319d77b-3da7-4efd-aca1-b2426024e104', 'khaltech7@gmail.com', 'owner', 'Khaltech Maintenance', 'maintenance_staff', 'Maintenance / Caretaker', 'All Properties', 'Active', '#D8F3E5')
+        ('1319d77b-3da7-4efd-aca1-b2426024e1ad', 'ochiengpeterson507@gmail.com', 'owner', 'Peterson Ochieng', 'owner', 'Super Admin (Owner)', 'All Properties', 'Active', '#D5F267')
       ON CONFLICT (email) DO NOTHING;
     `).catch((e) => console.warn("[Seed Profiles Notice]", e?.message));
-
-    await pg.exec(`
-      INSERT INTO public.properties (id, code_prefix, name, address, total_units, occupied_units, monthly_revenue, manager_name, rating, variant)
-      VALUES
-        ('100726ca-a767-47b5-b4e3-c8039d3ecb44', 'A', 'POTRO', 'Nairobi, Kenya', 10, 2, 70000, 'Peterson Ochieng', 5.00, 'deluxe'),
-        ('0c463757-bf3f-44a6-b901-e1aa23659a82', 'B', 'KIAMBU APARTMENT', 'Kiambu, Kenya', 10, 1, 35000, 'Peterson Ochieng', 5.00, 'deluxe')
-      ON CONFLICT (name) DO NOTHING;
-
-      INSERT INTO public.payhero_paybills (id, paybill_number, paybill_name, channel_id, account_type, property_id, property_name, code_prefix, account_reference_format, is_default, status, notes)
-      VALUES
-        ('pb-potro-default', '4098871', 'PayHero M-Pesa PayBill — POTRO', 'CH-101', 'PayBill', '100726ca-a767-47b5-b4e3-c8039d3ecb44', 'POTRO', 'A', 'TENANT_REF', TRUE, 'Active', 'Primary PayBill for POTRO apartments (Account Ref: A-001, A-002...)'),
-        ('pb-kiambu-02', '4098872', 'PayHero M-Pesa PayBill — KIAMBU APARTMENT', 'CH-102', 'PayBill', '0c463757-bf3f-44a6-b901-e1aa23659a82', 'KIAMBU APARTMENT', 'B', 'TENANT_REF', FALSE, 'Active', 'Dedicated PayBill for KIAMBU APARTMENT (Account Ref: B-001, B-002...)')
-      ON CONFLICT (id) DO NOTHING;
-
-      INSERT INTO public.unit_types (id, property_id, property_name, name, variant, size_sqm, bedrooms, max_tenants, monthly_rent, occupied_count, total_count, status, description, long_description, features, amenities)
-      VALUES
-        ('ut-potro-deluxe', '100726ca-a767-47b5-b4e3-c8039d3ecb44', 'POTRO', 'Deluxe', 'deluxe', 75, '2 Bedrooms', 3, 35000, 2, 10, 'Available',
-         'Deluxe residential units at POTRO.',
-         'Modern Deluxe residential apartments at POTRO, managed by Peterson Ochieng.',
-         '["Spacious Living Area", "Modern Kitchen", "Private Balcony", "High-Speed Fiber Ready"]'::jsonb,
-         '["24/7 Security", "Reliable Water Supply", "Resident Parking"]'::jsonb),
-        ('ut-kiambu-family', '0c463757-bf3f-44a6-b901-e1aa23659a82', 'KIAMBU APARTMENT', 'Family', 'deluxe', 85, '3 Bedrooms', 5, 35000, 1, 10, 'Available',
-         'Family residential units at KIAMBU APARTMENT.',
-         'Modern Family residential apartments at KIAMBU APARTMENT, managed by Peterson Ochieng.',
-         '["Spacious Living Area", "Modern Kitchen", "Private Balcony", "High-Speed Fiber Ready"]'::jsonb,
-         '["24/7 Security", "Reliable Water Supply", "Resident Parking"]'::jsonb)
-      ON CONFLICT (id) DO NOTHING;
-
-      INSERT INTO public.units (id, property_id, property_name, unit_type_id, unit_number, unit_type_name, floor_number, monthly_rent, status, tenant_ref)
-      VALUES
-        ('unit-potro-101', '100726ca-a767-47b5-b4e3-c8039d3ecb44', 'POTRO', 'ut-potro-deluxe', 'Unit 101', 'Deluxe', 1, 35000, 'Occupied', 'A-001'),
-        ('unit-kiambu-101', '0c463757-bf3f-44a6-b901-e1aa23659a82', 'KIAMBU APARTMENT', 'ut-kiambu-family', 'Unit 101', 'Family', 1, 35000, 'Occupied', 'B-001')
-      ON CONFLICT (id) DO NOTHING;
-
-      INSERT INTO public.tenants (id, property_id, property_name, tenant_ref, full_name, phone, email, dob, gender, nationality, id_number, tier, on_time_streak, security_deposit, vehicle_info, avatar_bg)
-      VALUES
-        ('eea6b1e9-7331-49cb-87ee-530c47be1034', '100726ca-a767-47b5-b4e3-c8039d3ecb44', 'POTRO', 'A-001', 'Peterson Ochieng', '+254799884308', 'ochiengpeterson507@gmail.com', '1990-01-01', 'Resident', 'Kenyan', '30000001', 'Verified Tenant', 'Active Lease', 35000, 'None', '#D5F267'),
-        ('9c023118-36a8-4c87-a706-d058b9b4564a', '100726ca-a767-47b5-b4e3-c8039d3ecb44', 'POTRO', 'A-002', 'daniel gitonga', '0104918848', 'danielgitonga@gmail.com', '1992-05-12', 'Resident', 'Kenyan', '30000002', 'Verified Tenant', 'Active Lease', 35000, 'None', '#D8F3E5'),
-        ('055acfbc-f55e-4fde-9e17-2d911e1c8435', '0c463757-bf3f-44a6-b901-e1aa23659a82', 'KIAMBU APARTMENT', 'B-001', 'JAMES NGANGA', '254119466519', 'jamesnganga@gmail.com', '1989-08-20', 'Resident', 'Kenyan', '30000003', 'Verified Tenant', 'Active Lease', 35000, 'None', '#E0E8F9')
-      ON CONFLICT (tenant_ref) DO NOTHING;
-
-      INSERT INTO public.leases (id, lease_code, tenant_id, tenant_ref, unit_id, unit_number, unit_type, property_name, monthly_rent, base_rent, utility_package, maintenance_fee, parking_fee, occupants, lease_duration, lease_start, lease_end, lease_notes, perks, payment_method, is_active)
-      VALUES
-        ('ls-a001-2141', 'LS-A001-2141', 'eea6b1e9-7331-49cb-87ee-530c47be1034', 'A-001', 'unit-potro-101', 'Unit 101', 'Deluxe', 'POTRO', 35000, 35000, 0, 0, 0, '1 Adult', '12 Months', 'Nov 1, 2026', 'Oct 31, 2027', 'Standard residential lease agreement.', '[]'::jsonb, 'M-Pesa / Bank Transfer', TRUE),
-        ('ls-a002-1948', 'LS-A002-1948', '9c023118-36a8-4c87-a706-d058b9b4564a', 'A-002', 'unit-potro-101', 'Unit 101', 'Deluxe', 'POTRO', 35000, 35000, 0, 0, 0, '1 Adult', '12 Months', 'Nov 1, 2026', 'Oct 31, 2027', 'Standard residential lease agreement.', '[]'::jsonb, 'M-Pesa / Bank Transfer', TRUE),
-        ('ls-b001-0135', 'LS-B001-0135', '055acfbc-f55e-4fde-9e17-2d911e1c8435', 'B-001', 'unit-kiambu-101', 'Unit 101', 'Family', 'KIAMBU APARTMENT', 35000, 35000, 0, 0, 0, '1 Adult', '12 Months', 'Nov 1, 2026', 'Oct 31, 2027', 'Standard residential lease agreement.', '[]'::jsonb, 'M-Pesa / Bank Transfer', TRUE)
-      ON CONFLICT (lease_code) DO NOTHING;
-
-      INSERT INTO public.rent_payments (id, payment_code, lease_id, tenant_id, tenant_ref, tenant_name, avatar_bg, property_name, unit_type, unit_number, payment_note, lease_term, due_date, paid_date, amount, status)
-      VALUES
-        ('pay-a001-2141', 'LS-A001-2141', 'ls-a001-2141', 'eea6b1e9-7331-49cb-87ee-530c47be1034', 'A-001', 'Peterson Ochieng', '#D5F267', 'POTRO', 'Deluxe', 'Unit 101', 'Rent Payment', '12 Months', 'Nov 5, 2026', 'Nov 5, 2026', 35000, 'Paid'),
-        ('pay-a002-1948', 'LS-A002-1948', 'ls-a002-1948', '9c023118-36a8-4c87-a706-d058b9b4564a', 'A-002', 'daniel gitonga', '#D8F3E5', 'POTRO', 'Deluxe', 'Unit 101', 'Rent Payment', '12 Months', 'Nov 5, 2026', '-', 35000, 'Pending'),
-        ('pay-b001-0135', 'LS-B001-0135', 'ls-b001-0135', '055acfbc-f55e-4fde-9e17-2d911e1c8435', 'B-001', 'JAMES NGANGA', '#E0E8F9', 'KIAMBU APARTMENT', 'Family', 'Unit 101', 'Rent Payment', '12 Months', 'Nov 5, 2026', 'Nov 5, 2026', 35000, 'Paid')
-      ON CONFLICT (id) DO NOTHING;
-    `).catch((e) => console.warn("[Seed Core Tables Notice]", e?.message));
-
-    await pg.exec(`
-      INSERT INTO public.sms_logs (id, tenant_id, tenant_ref, tenant_name, recipient_phone, property_name, unit_number, trigger_type, message_body, status, delivery_status, provider, created_at)
-      VALUES
-        ('e15b27f1-ce2d-4aa6-87fe-c079369f520f', '055acfbc-f55e-4fde-9e17-2d911e1c8435', 'B-001', 'JAMES NGANGA', '254119466519', 'KIAMBU APARTMENT', 'Unit 101', 'rent_due_soon', 'Dear JAMES NGANGA, friendly reminder that your rent of KSh 35,000 for KIAMBU APARTMENT, Unit 101 (Account Ref: B-001) is due soon.', 'Delivered', 'Delivered', 'Sozuri', '2026-11-11T17:24:19.92+00:00'),
-        ('1fed383e-e2b7-4f75-a481-3fd7beb8e1da', '9c023118-36a8-4c87-a706-d058b9b4564a', 'A-002', 'daniel gitonga', '0104918848', 'POTRO', 'Unit 101', 'rent_due_soon', 'Dear daniel gitonga, friendly reminder that your rent of KSh 35,000 for POTRO, Unit 101 (Account Ref: A-002) is due soon.', 'Delivered', 'Delivered', 'Sozuri', '2026-11-11T17:23:53.524+00:00'),
-        ('4bda1ac2-dcf2-415c-a0f8-cc9ba569638b', '9c023118-36a8-4c87-a706-d058b9b4564a', 'A-002', 'daniel gitonga', '0104918848', 'POTRO', 'Unit 101', 'rent_due_soon', 'Dear daniel gitonga, friendly reminder that your rent of KSh 35,000 for POTRO, Unit 101 (Account Ref: A-002) is due soon.', 'Delivered', 'Delivered', 'Sozuri', '2026-11-11T15:15:41.29+00:00')
-      ON CONFLICT (id) DO NOTHING;
-    `).catch((e) => console.warn("[Seed SMS Logs Notice]", e?.message));
   }
 
   try {
@@ -4153,7 +4086,7 @@ async function fetchFullDatabaseState(forceRefresh = false) {
           reviewsRows = rvRes.data || [];
           activitiesRows = acRes.data || [];
           propImagesRows = cachedPropImagesRows;
-          if (propsRows.length > 0 || tenantsRows.length > 0 || paymentsRows.length > 0) {
+          if (!pRes.error && !tRes.error && !payRes.error) {
             loadedFromSupabase = true;
           }
         }
@@ -4161,7 +4094,7 @@ async function fetchFullDatabaseState(forceRefresh = false) {
         return cachedFullDatabaseState;
       }
     }
-  if (!loadedFromSupabase && pg) {
+  if (!loadedFromSupabase && !isSupabaseLive && pg) {
     const [uRes, pRes, utRes, unRes, tRes, lRes, payRes, expRes, mRes, thRes, tkRes, rvRes, acRes, pImgRes] = await Promise.all([pg.query(`SELECT * FROM public.profiles ORDER BY created_at ASC;`), pg.query(`SELECT * FROM public.properties ORDER BY created_at ASC;`), pg.query(`SELECT * FROM public.unit_types ORDER BY created_at DESC;`), pg.query(`SELECT * FROM public.units ORDER BY created_at ASC;`), pg.query(`SELECT * FROM public.tenants ORDER BY tenant_ref ASC;`), pg.query(`SELECT * FROM public.leases ORDER BY created_at DESC;`), pg.query(`SELECT * FROM public.rent_payments ORDER BY created_at DESC;`), pg.query(`SELECT * FROM public.expenses ORDER BY created_at DESC;`), pg.query(`SELECT * FROM public.maintenance_requests ORDER BY created_at DESC;`), pg.query(`SELECT * FROM public.chat_threads ORDER BY created_at DESC;`), pg.query(`SELECT * FROM public.property_tasks ORDER BY created_at DESC;`), pg.query(`SELECT * FROM public.property_reviews ORDER BY created_at DESC;`), pg.query(`SELECT * FROM public.activity_logs ORDER BY created_at DESC LIMIT 25;`), pg.query(`SELECT * FROM public.property_images ORDER BY display_order ASC;`).catch(() => ({ rows: [] }))]);
     usersRows = uRes.rows;
     propsRows = pRes.rows;
@@ -7170,7 +7103,9 @@ async function createApp() {
       await Promise.all([
         unitIds.length > 0 ? supabaseAdmin.from("leases").update({ unit_id: null }).in("unit_id", unitIds) : Promise.resolve(),
         supabaseAdmin.from("unit_types").delete().eq("property_id", propId),
-        supabaseAdmin.from("tenants").update({ property_id: null }).eq("property_id", propId)
+        supabaseAdmin.from("tenants").update({ property_id: null }).eq("property_id", propId),
+        supabaseAdmin.from("property_images").delete().eq("property_id", propId),
+        supabaseAdmin.from("payhero_paybills").update({ property_id: null }).eq("property_id", propId),
       ]);
       if (unitIds.length > 0) {
         await supabaseAdmin.from("units").delete().eq("property_id", propId);
@@ -7179,15 +7114,20 @@ async function createApp() {
       if (delErr) {
         return res.status(400).json({ error: delErr.message });
       }
-      void pg.query(`DELETE FROM public.properties WHERE id = $1;`, [propId]).catch(() => {
-      });
-      invalidateFullDatabaseStateCache();
+      void pg.query(`DELETE FROM public.units WHERE property_id = $1;`, [propId]).catch(() => {});
+      void pg.query(`DELETE FROM public.unit_types WHERE property_id = $1;`, [propId]).catch(() => {});
+      void pg.query(`DELETE FROM public.properties WHERE id = $1;`, [propId]).catch(() => {});
+      cachedFullDatabaseState = null;
+      invalidatePropertyMediaCache();
       void logActivity("property", "Property Removed", `${target2.name} was removed from the portfolio.`, req.currentUser?.fullName || "Owner", void 0, "mint");
       return res.json({ success: true });
     }
     const target = await pg.query(`SELECT name FROM public.properties WHERE id = $1;`, [propId]);
+    await pg.query(`DELETE FROM public.units WHERE property_id = $1;`, [propId]).catch(() => {});
+    await pg.query(`DELETE FROM public.unit_types WHERE property_id = $1;`, [propId]).catch(() => {});
     await pg.query(`DELETE FROM public.properties WHERE id = $1;`, [propId]);
-    invalidateFullDatabaseStateCache();
+    cachedFullDatabaseState = null;
+    invalidatePropertyMediaCache();
     if (target.rows[0]) {
       void logActivity("property", "Property Removed", `${target.rows[0].name} was removed from the portfolio.`, req.currentUser?.fullName || "Owner", void 0, "mint");
     }

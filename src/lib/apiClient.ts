@@ -3801,11 +3801,33 @@ export const rentalApi = {
       return await apiRequest<{ success: boolean }>(`/api/properties/${id}`, {
         method: 'DELETE',
       });
-    } catch (backendErr) {
-      if (!isSupabaseConfigured || !supabase) throw backendErr;
+    } catch (backendErr: any) {
+      if (
+        backendErr?.statusCode === 401 ||
+        backendErr?.statusCode === 403 ||
+        backendErr?.statusCode === 404 ||
+        !isSupabaseConfigured ||
+        !supabase
+      ) {
+        throw backendErr;
+      }
     }
 
     if (isSupabaseConfigured && supabase) {
+      const { data: propUnits } = await supabase.from('units').select('id').eq('property_id', id);
+      const unitIds = (propUnits || []).map((u: any) => u.id);
+      await Promise.all([
+        unitIds.length > 0
+          ? supabase.from('leases').update({ unit_id: null }).in('unit_id', unitIds)
+          : Promise.resolve(),
+        supabase.from('unit_types').delete().eq('property_id', id),
+        supabase.from('tenants').update({ property_id: null }).eq('property_id', id),
+        supabase.from('property_images').delete().eq('property_id', id),
+        supabase.from('payhero_paybills').update({ property_id: null }).eq('property_id', id),
+      ]);
+      if (unitIds.length > 0) {
+        await supabase.from('units').delete().eq('property_id', id);
+      }
       const { error } = await supabase.from('properties').delete().eq('id', id);
       if (error) {
         throw createDiagnosticError({
