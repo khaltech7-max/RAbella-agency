@@ -134,6 +134,7 @@ const COMPLETE_SETTINGS_SQL_PATH = path.resolve(process.cwd(), "supabase", "migr
 const ANNIVERSARY_BILLING_SQL_PATH = path.resolve(process.cwd(), "supabase", "migrations", "015_anniversary_billing_cycle.sql");
 const TENANT_DEPOSIT_VACATE_SQL_PATH = path.resolve(process.cwd(), "supabase", "migrations", "016_tenant_deposit_settlement_and_vacate.sql");
 const FIX_TENANT_EDIT_SYNC_SQL_PATH = path.resolve(process.cwd(), "supabase", "migrations", "017_fix_tenant_edit_billing_sync.sql");
+const FIX_EXPENSES_VACATE_SQL_PATH = path.resolve(process.cwd(), "supabase", "migrations", "018_fix_expenses_and_vacate_damage_columns.sql");
 const UPLOADS_DIR = isServerless ? path.resolve('/tmp', 'uploads', 'property-images') : path.resolve(process.cwd(), "public", "uploads", "property-images");
 try {
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -424,6 +425,53 @@ async function resolveValidProfileUuid(candidateId) {
   }
   return firstProf?.id || null;
 }
+
+async function insertSupabaseExpense(input: {
+  expenseTitle: string;
+  category: string;
+  propertyName: string;
+  quantity: number;
+  amount: number;
+  expenseDate: string;
+  expenseMonth?: string;
+  status?: string;
+  recordedBy?: string | null;
+}) {
+  if (!supabaseAdmin) return { data: null, error: new Error("Supabase admin client not initialized.") };
+  const baseRow = {
+    expense_title: input.expenseTitle,
+    category: input.category,
+    property_name: input.propertyName,
+    quantity: input.quantity,
+    amount: input.amount,
+    expense_date: input.expenseDate,
+    status: input.status || "Completed",
+  };
+  const candidates: Record<string, any>[] = [
+    {
+      ...baseRow,
+      ...(input.expenseMonth ? { expense_month: input.expenseMonth } : {}),
+      ...(input.recordedBy ? { recorded_by: input.recordedBy } : {}),
+    },
+    {
+      ...baseRow,
+      ...(input.recordedBy ? { recorded_by: input.recordedBy } : {}),
+    },
+    baseRow,
+  ];
+  let lastError: any = null;
+  for (const row of candidates) {
+    const { data, error } = await supabaseAdmin.from("expenses").insert(row).select("*").single();
+    if (!error && data) {
+      return { data, error: null };
+    }
+    lastError = error;
+    if (error && markSupabaseIfQuotaRestricted(error)) {
+      return { data: null, error };
+    }
+  }
+  return { data: null, error: lastError };
+}
 const EMBEDDED_BASE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS public.profiles (
   id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::TEXT,
@@ -570,15 +618,15 @@ CREATE TABLE IF NOT EXISTS public.rent_payments (
 );
 CREATE TABLE IF NOT EXISTS public.expenses (
   id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::TEXT,
-  expense_code TEXT UNIQUE NOT NULL,
-  property_name TEXT NOT NULL,
-  title TEXT NOT NULL,
+  expense_title TEXT NOT NULL,
   category TEXT NOT NULL,
+  property_name TEXT NOT NULL,
+  quantity INTEGER NOT NULL DEFAULT 1,
   amount NUMERIC(12,2) NOT NULL DEFAULT 0,
-  date TEXT NOT NULL,
-  vendor TEXT NOT NULL,
-  paid_by TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'Paid',
+  expense_date TEXT NOT NULL,
+  expense_month TEXT,
+  status TEXT NOT NULL DEFAULT 'Completed',
+  recorded_by TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE TABLE IF NOT EXISTS public.maintenance_requests (
@@ -882,6 +930,11 @@ async function initPostgresDatabase() {
     const fixTenantEditSyncSql = safeReadSqlFile(FIX_TENANT_EDIT_SYNC_SQL_PATH);
     if (fixTenantEditSyncSql) {
       await executeMigrationSql(fixTenantEditSyncSql);
+    }
+
+    const fixExpensesVacateSql = safeReadSqlFile(FIX_EXPENSES_VACATE_SQL_PATH);
+    if (fixExpensesVacateSql) {
+      await executeMigrationSql(fixExpensesVacateSql);
     }
 
     await pg.exec(`
@@ -4255,8 +4308,9 @@ async function fetchFullDatabaseState(forceRefresh = false) {
   const leaseByTenantRef = /* @__PURE__ */ new Map();
   const leaseByTenantId = /* @__PURE__ */ new Map();
   for (const l of leasesRows) {
-    if (l.tenant_ref) leaseByTenantRef.set(String(l.tenant_ref).trim().toUpperCase(), l);
-    if (l.tenant_id) leaseByTenantId.set(String(l.tenant_id), l);
+    const refKey = String(l.tenant_ref || "").trim().toUpperCase();
+    if (refKey && !leaseByTenantRef.has(refKey)) leaseByTenantRef.set(refKey, l);
+    if (l.tenant_id && !leaseByTenantId.has(String(l.tenant_id))) leaseByTenantId.set(String(l.tenant_id), l);
   }
 
   const payments = paymentsRows.map((r) => {
@@ -4704,6 +4758,7 @@ function computeRealAnalytics(properties, unitTypes, tenants, payments, expenses
   const finSummary = computePortfolioFinancialSummary(
     tenants.map((t) => ({
       id: t.id || t.tenantRef,
+      tenantRef: t.tenantRef,
       name: t.name,
       unitNumber: t.unitNumber,
       propertyName: t.property,
@@ -4878,7 +4933,20 @@ function computeRealAnalytics(properties, unitTypes, tenants, payments, expenses
   });
   const earningsYearly = monthNames.map((mShort, mIdx) => {
     const mRentIncome = rentPayments.filter((p) => paymentMatchesMonth(p, mShort, mIdx)).reduce((s, p) => s + getCollectedPaymentAmount(p), 0);
-    const mOtherIncome = payments.filter((p) => isOtherIncomeTransaction(p) && paymentMatchesMonth(p, mShort, mIdx)).reduce((s, p) => s + getCollectedPaymentAmount(p), 0);
+    const mOtherPayments = payments.filter((p) => isOtherIncomeTransaction(p) && paymentMatchesMonth(p, mShort, mIdx)).reduce((s, p) => s + getCollectedPaymentAmount(p), 0);
+    const mDepositDeductions = tenants
+      .filter((t) => {
+        if (!t.depositDeductionAmount || Number(t.depositDeductionAmount) <= 0) return false;
+        const settledRef = t.depositSettledAt || t.vacatedAt;
+        if (!settledRef) return mIdx === currentMonthIdx;
+        const sd = new Date(settledRef);
+        if (!Number.isNaN(sd.getTime())) {
+          return sd.getMonth() === mIdx && sd.getFullYear() === currentYear;
+        }
+        return String(settledRef).toLowerCase().includes(mShort.toLowerCase());
+      })
+      .reduce((s, t) => s + Number(t.depositDeductionAmount || 0), 0);
+    const mOtherIncome = mOtherPayments + mDepositDeductions;
     const mIncome = mRentIncome + mOtherIncome;
     const mExpense = expenses.filter((e) => {
       if (String(e.date).toLowerCase().includes(mShort.toLowerCase())) {
@@ -7587,6 +7655,44 @@ async function createApp() {
         }
       }
       if (!supaUnavailable && propRow2) {
+      // Idempotency guard: prevent duplicate tenant + duplicate initial payment on retries or rapid double-submits
+      const recentCutoffIso = new Date(Date.now() - 90 * 1000).toISOString();
+      const { data: recentDupTenants } = await supabaseAdmin
+        .from("tenants")
+        .select("*")
+        .eq("property_id", propRow2.id)
+        .ilike("email", cleanEmail)
+        .gte("created_at", recentCutoffIso)
+        .order("created_at", { ascending: false })
+        .limit(3);
+      if (Array.isArray(recentDupTenants) && recentDupTenants.length > 0) {
+        const matchedDup = recentDupTenants.find(
+          (cand) =>
+            String(cand.full_name || "").trim().toLowerCase() === cleanName.toLowerCase()
+        ) || recentDupTenants[0];
+        const { data: dupLeases } = await supabaseAdmin
+          .from("leases")
+          .select("unit_number")
+          .eq("tenant_id", matchedDup.id)
+          .limit(1);
+        const dupUnit = String(dupLeases?.[0]?.unit_number || "").trim().toLowerCase();
+        if (!dupUnit || dupUnit === cleanUnitNumber.toLowerCase()) {
+          const refreshedDupState = await fetchFullDatabaseState(true);
+          const existingProfile = refreshedDupState.tenants.find((t) => t.id === matchedDup.id);
+          if (existingProfile) {
+            const existingInitialPay = refreshedDupState.payments.find(
+              (p) =>
+                String(p.tenantRef || "").toUpperCase() === String(existingProfile.tenantRef || "").toUpperCase() &&
+                !isDepositTransaction(p)
+            );
+            return res.status(201).json({
+              ...existingProfile,
+              ...(existingInitialPay ? { initialPayment: existingInitialPay } : {}),
+            });
+          }
+        }
+      }
+
       const payStatus2 = initialPaymentStatus === "Paid" ? "Paid" : "Pending";
       const baseTenantInsertSupa = { property_id: propRow2.id, tenant_ref: "AUTO", full_name: cleanName, phone: String(phone || "Not provided").trim(), email: cleanEmail, dob: dob || formatShortDate(/* @__PURE__ */ new Date()), gender: gender || "Resident", nationality: nationality || "Kenyan", id_number: idNumber || `ID-${Date.now().toString().slice(-6)}`, tier: "Verified Tenant", on_time_streak: "Active Lease", security_deposit: depositNum, vehicle_info: vehicleInfo || "Registered Resident Vehicle", avatar_bg: "#D8F3E5" };
       const [unitRes, utRes, existingActiveLeasesInUnitRes, tenantInsertRes, validConfirmerId] = await Promise.all([
@@ -7626,14 +7732,11 @@ async function createApp() {
           unitRow = insertedUnit;
         }
       }
-      if (!wasUnitAlreadyOccupied) {
-        if (matchedUnitType) {
-          const totUt = Math.max(1, Number(matchedUnitType.total_count || 1));
-          const nextUtOcc = Math.min(totUt, Math.max(0, Number(matchedUnitType.occupied_count || 0)) + 1);
-          const nextUtStatus = matchedUnitType.status === "Inactive" ? "Inactive" : nextUtOcc < totUt ? "Available" : "Occupied";
-          await supabaseAdmin.from("unit_types").update({ occupied_count: nextUtOcc, status: nextUtStatus }).eq("id", matchedUnitType.id);
-        }
-        await syncPropertyOccupancyInDb(propRow2.id, propRow2.name);
+      if (!wasUnitAlreadyOccupied && matchedUnitType) {
+        const totUt = Math.max(1, Number(matchedUnitType.total_count || 1));
+        const nextUtOcc = Math.min(totUt, Math.max(0, Number(matchedUnitType.occupied_count || 0)) + 1);
+        const nextUtStatus = matchedUnitType.status === "Inactive" ? "Inactive" : nextUtOcc < totUt ? "Available" : "Occupied";
+        await supabaseAdmin.from("unit_types").update({ occupied_count: nextUtOcc, status: nextUtStatus }).eq("id", matchedUnitType.id);
       }
       const leaseCode2 = `LS-${generatedRef2.replace("-", "")}-${Date.now().toString().slice(-4)}`;
       const base2 = Math.round(rentNum * 0.88);
@@ -7665,14 +7768,28 @@ async function createApp() {
         return res.status(400).json({ error: `Tenant created (${generatedRef2}), but lease creation failed: ${leaseErr.message}` });
       }
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-      const basePayInsert2 = { payment_code: buildAnniversaryInvoiceCode(generatedRef2, periodStart2), lease_id: newLease?.id || null, tenant_id: newTenant2.id, tenant_ref: generatedRef2, tenant_name: newTenant2.full_name, avatar_bg: "#D8F3E5", property_name: propRow2.name, unit_type: resolvedUnitType, unit_number: cleanUnitNumber, payment_note: periodNote2, lease_term: leaseDuration || "12 Months", due_date: resolvedDueDate2, paid_date: payStatus2 === "Paid" ? nairobiToday2 : "-", amount_due: rentNum, amount_paid: payStatus2 === "Paid" ? rentNum : 0, status: payStatus2 === "Paid" ? "Paid" : resolvedDueDate2 < nairobiToday2 ? "Overdue" : "Pending", confirmed_by: validConfirmerId, confirmed_at: payStatus2 === "Paid" ? nowIso : null };
-      let payRes2 = await supabaseAdmin.from("rent_payments").insert({ ...basePayInsert2, invoice_date: periodStart2, billing_period_start: periodStart2, billing_period_end: periodEnd2, billing_period_key: periodKey2, billing_anniversary_day: cycle0Supa.anniversaryDay }).select("*").single();
-      if (payRes2.error) {
-        payRes2 = await supabaseAdmin.from("rent_payments").insert(basePayInsert2).select("*").single();
+      const { data: existingInitPayRows } = await supabaseAdmin
+        .from("rent_payments")
+        .select("*")
+        .eq("tenant_id", newTenant2.id)
+        .limit(5);
+      const alreadyHasInitPay = Array.isArray(existingInitPayRows)
+        ? existingInitPayRows.find((r) => !isDepositTransaction(r))
+        : null;
+      let createdPayRow = alreadyHasInitPay || null;
+      let payErr: any = null;
+      if (!createdPayRow) {
+        const basePayInsert2 = { payment_code: buildAnniversaryInvoiceCode(generatedRef2, periodStart2), lease_id: newLease?.id || null, tenant_id: newTenant2.id, tenant_ref: generatedRef2, tenant_name: newTenant2.full_name, avatar_bg: "#D8F3E5", property_name: propRow2.name, unit_type: resolvedUnitType, unit_number: cleanUnitNumber, payment_note: periodNote2, lease_term: leaseDuration || "12 Months", due_date: resolvedDueDate2, paid_date: payStatus2 === "Paid" ? nairobiToday2 : "-", amount: rentNum, amount_due: rentNum, amount_paid: payStatus2 === "Paid" ? rentNum : 0, status: payStatus2 === "Paid" ? "Paid" : resolvedDueDate2 < nairobiToday2 ? "Overdue" : "Pending", confirmed_by: validConfirmerId, confirmed_at: payStatus2 === "Paid" ? nowIso : null };
+        let payRes2 = await supabaseAdmin.from("rent_payments").insert({ ...basePayInsert2, invoice_date: periodStart2, billing_period_start: periodStart2, billing_period_end: periodEnd2, billing_period_key: periodKey2, billing_anniversary_day: cycle0Supa.anniversaryDay }).select("*").single();
+        if (payRes2.error) {
+          const minimalPayInsert2 = { payment_code: basePayInsert2.payment_code, lease_id: newLease?.id || null, tenant_id: newTenant2.id, tenant_ref: generatedRef2, tenant_name: newTenant2.full_name, avatar_bg: "#D8F3E5", property_name: propRow2.name, unit_type: resolvedUnitType, unit_number: cleanUnitNumber, payment_note: periodNote2, lease_term: leaseDuration || "12 Months", due_date: resolvedDueDate2, paid_date: basePayInsert2.paid_date, amount: rentNum, status: basePayInsert2.status, confirmed_by: validConfirmerId, confirmed_at: basePayInsert2.confirmed_at };
+          payRes2 = await supabaseAdmin.from("rent_payments").insert(minimalPayInsert2).select("*").single();
+        }
+        createdPayRow = payRes2.data;
+        payErr = payRes2.error;
       }
-      const { data: createdPayRow, error: payErr } = payRes2;
-      if (payErr) {
-        return res.status(400).json({ error: `Tenant & Lease saved (${generatedRef2}), but initial rent invoice failed: ${payErr.message}` });
+      if (payErr || !createdPayRow) {
+        return res.status(400).json({ error: `Tenant & Lease saved (${generatedRef2}), but initial rent invoice failed: ${payErr?.message || "Unknown error"}` });
       }
       await syncPropertyOccupancyInDb(propRow2.id, propRow2.name);
       const actorName = req.currentUser?.fullName || "ARabella agency System";
@@ -8335,7 +8452,7 @@ async function createApp() {
     const chosenExpenseCategory = allowedCategories.has(String(expenseCategory || ""))
       ? String(expenseCategory)
       : "Maintenance and Repairs";
-    const shouldCreateExpense = Boolean(recordDamageAsExpense) && damageNum > 0;
+    const shouldCreateExpense = recordDamageAsExpense !== false && damageNum > 0;
 
     const resolveStatus = (heldAmount: number) => {
       const requested = String(depositStatus || "");
@@ -8408,7 +8525,22 @@ async function createApp() {
         deposit_settled_at: settledAtIso,
         deposit_settled_by: actorName,
       };
-      const { error: tVacErr } = await supabaseAdmin.from("tenants").update(supaTenantPatch).eq("id", t2.id);
+      let { error: tVacErr } = await supabaseAdmin.from("tenants").update(supaTenantPatch).eq("id", t2.id);
+      if (tVacErr) {
+        const coreVacRes = await supabaseAdmin
+          .from("tenants")
+          .update({
+            on_time_streak: "Vacated",
+            tenancy_status: "Vacated",
+            vacated_at: cleanVacatedAt,
+            deposit_status: finalDepositStatus,
+            deposit_returned_amount: returnedNum,
+            deposit_deduction_amount: damageNum,
+            deposit_damage_notes: cleanDamageNotes,
+          })
+          .eq("id", t2.id);
+        tVacErr = coreVacRes.error;
+      }
       if (tVacErr) {
         await supabaseAdmin.from("tenants").update({ on_time_streak: "Vacated" }).eq("id", t2.id);
       }
@@ -8418,6 +8550,20 @@ async function createApp() {
           .from("leases")
           .update({ is_active: false, lease_end: cleanVacatedAt, lease_notes: nextLeaseNotes })
           .eq("id", leaseRow.id);
+      } else {
+        await supabaseAdmin.from("leases").insert({
+          lease_code: `LS-${String(t2.tenant_ref || "TEN").replace("-", "")}-VAC-${Date.now().toString().slice(-4)}`,
+          tenant_id: t2.id,
+          tenant_ref: t2.tenant_ref,
+          unit_number: cleanUnit,
+          unit_type: cleanUnitType,
+          property_name: cleanProperty,
+          monthly_rent: Number(t2.monthly_rent || 0),
+          lease_start: cleanVacatedAt,
+          lease_end: cleanVacatedAt,
+          lease_notes: nextLeaseNotes,
+          is_active: false,
+        });
       }
 
       // Check if any OTHER active lease/tenant still occupies this exact unit in this property
@@ -8509,21 +8655,20 @@ async function createApp() {
         const expDateStr = formatYmdShort(cleanVacatedAt);
         const expMonth = extractMonthShort(expDateStr);
         const validRecorderId = await resolveValidProfileUuid(req.currentUser?.id);
-        const { data: expCreated, error: expErr } = await supabaseAdmin
-          .from("expenses")
-          .insert({
-            expense_title: finalTitle.slice(0, 220),
-            category: chosenExpenseCategory,
-            property_name: cleanProperty,
-            quantity: 1,
-            amount: damageNum,
-            expense_date: expDateStr,
-            expense_month: expMonth,
-            status: "Completed",
-            recorded_by: validRecorderId,
-          })
-          .select("*")
-          .single();
+        const { data: expCreated, error: expErr } = await insertSupabaseExpense({
+          expenseTitle: finalTitle.slice(0, 220),
+          category: chosenExpenseCategory,
+          propertyName: cleanProperty,
+          quantity: 1,
+          amount: damageNum,
+          expenseDate: expDateStr,
+          expenseMonth: expMonth,
+          status: "Completed",
+          recordedBy: validRecorderId,
+        });
+        if (expErr) {
+          console.warn("[Vacate Expense Insert Error]", expErr?.message || expErr);
+        }
         if (!expErr && expCreated) {
           createdExpense = {
             id: expCreated.id,
@@ -8555,6 +8700,7 @@ async function createApp() {
       return res.json({
         tenant: updatedProfile,
         expense: createdExpense,
+        expenses: refreshedState.expenses,
         properties: refreshedState.properties,
         unitTypes: refreshedState.unitTypes,
         analytics: refreshedState.analytics,
@@ -8665,6 +8811,7 @@ async function createApp() {
     return res.json({
       tenant: updated,
       expense: createdExpense,
+      expenses: fullState.expenses,
       properties: fullState.properties,
       unitTypes: fullState.unitTypes,
       analytics: fullState.analytics,
@@ -9227,7 +9374,17 @@ async function createApp() {
     const amtNum = Number(amount);
     if (supabaseAdmin && !isSupabaseQuotaRestricted()) {
       const validRecorderId = await resolveValidProfileUuid(req.currentUser?.id);
-      const { data: created, error } = await supabaseAdmin.from("expenses").insert({ expense_title: String(expense).trim(), category: category || "Maintenance and Repairs", property_name: property || "All Properties", quantity: Math.max(1, Number(quantity) || 1), amount: amtNum, expense_date: expDate, expense_month: expMonth, status: status || "Completed", recorded_by: validRecorderId }).select("*").single();
+      const { data: created, error } = await insertSupabaseExpense({
+        expenseTitle: String(expense).trim(),
+        category: category || "Maintenance and Repairs",
+        propertyName: property || "All Properties",
+        quantity: Math.max(1, Number(quantity) || 1),
+        amount: amtNum,
+        expenseDate: expDate,
+        expenseMonth: expMonth,
+        status: status || "Completed",
+        recordedBy: validRecorderId,
+      });
       if (error && markSupabaseIfQuotaRestricted(error)) {
         // Fall through to local PostgreSQL mirror
       } else {

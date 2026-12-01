@@ -47,6 +47,7 @@ import {
 } from 'recharts';
 import {
   RentPaymentRecord,
+  TenantProfile,
   NavPageId,
   DashboardAnalytics,
   DashboardTaskRecord,
@@ -67,6 +68,7 @@ import {
 interface DashboardPageProps {
   currentUser?: UserSession;
   payments: RentPaymentRecord[];
+  tenants?: TenantProfile[];
   properties: PropertyRecord[];
   analytics: DashboardAnalytics;
   tasks: DashboardTaskRecord[];
@@ -94,6 +96,7 @@ interface DashboardPageProps {
 export const DashboardPage: React.FC<DashboardPageProps> = ({
   currentUser,
   payments,
+  tenants = [],
   properties,
   analytics,
   tasks,
@@ -239,9 +242,15 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const fallbackRentCollected = payments
     .filter((p) => isRentTransaction(p))
     .reduce((s, p) => s + getCollectedPaymentAmount(p), 0);
-  const fallbackOtherIncome = payments
-    .filter((p) => isOtherIncomeTransaction(p))
-    .reduce((s, p) => s + getCollectedPaymentAmount(p), 0);
+  const fallbackDepositDeductions = tenants.reduce(
+    (s, t) => s + Math.max(0, Number(t.depositDeductionAmount || 0)),
+    0
+  );
+  const fallbackOtherIncome =
+    payments
+      .filter((p) => isOtherIncomeTransaction(p))
+      .reduce((s, p) => s + getCollectedPaymentAmount(p), 0) +
+    fallbackDepositDeductions;
   const fallbackDepositsReceived = payments
     .filter((p) => isDepositTransaction(p))
     .reduce((s, p) => s + getCollectedPaymentAmount(p), 0);
@@ -253,9 +262,14 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     analytics.rentCollected !== undefined
       ? analytics.rentCollected
       : analytics.totalRentRevenue || fallbackRentCollected;
+  const depositDeductionsAmount =
+    analytics.depositDeductions !== undefined
+      ? analytics.depositDeductions
+      : fallbackDepositDeductions;
   const otherIncomeAmount =
-    analytics.otherIncome !== undefined ? analytics.otherIncome : fallbackOtherIncome;
-  const depositDeductionsAmount = analytics.depositDeductions || 0;
+    analytics.otherIncome !== undefined
+      ? Math.max(analytics.otherIncome, depositDeductionsAmount)
+      : fallbackOtherIncome;
   const totalRevenueAmount =
     analytics.totalRevenue !== undefined
       ? analytics.totalRevenue
@@ -374,7 +388,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                       Other Income
                     </h3>
                     <p className="text-[11.5px] text-slate-500 dark:text-slate-400 mt-0.5">
-                      This month
+                      Fees &amp; deposit deductions
                     </p>
                   </div>
                   <div className="w-10 h-10 rounded-full bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
@@ -389,8 +403,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 </p>
               </div>
               <div className="mt-4 pt-3 border-t border-slate-100 dark:border-white/10">
-                <p className="text-[12px] font-medium text-slate-500 dark:text-slate-400 leading-snug">
-                  Other property income
+                <p className="text-[12px] font-medium text-slate-500 dark:text-slate-400 leading-snug tabular-nums">
+                  Deductions: KSh {depositDeductionsAmount.toLocaleString()}
                 </p>
               </div>
             </div>

@@ -282,6 +282,7 @@ export function getOutstandingPaymentAmount(payment?: ClassifiablePaymentLike | 
 
 export interface TenantFinancialLike {
   id?: string;
+  tenantRef?: string;
   name?: string;
   unitNumber?: string;
   propertyName?: string;
@@ -476,11 +477,13 @@ export function computePortfolioFinancialSummary(
     ensurePropBucket(p.name, p.id);
   }
 
-  // Index tenants by ID and by (name + unit)
+  // Index tenants by ID, tenantRef, and by (name + unit)
   const tenantById = new Map<string, TenantFinancialLike>();
+  const tenantByRef = new Map<string, TenantFinancialLike>();
   const tenantByNameUnit = new Map<string, TenantFinancialLike>();
   for (const t of tenants) {
     if (t.id) tenantById.set(String(t.id), t);
+    if (t.tenantRef) tenantByRef.set(String(t.tenantRef).trim().toUpperCase(), t);
     const nk = `${String(t.name || '').trim().toLowerCase()}::${String(t.unitNumber || '').trim().toLowerCase()}`;
     tenantByNameUnit.set(nk, t);
   }
@@ -511,13 +514,15 @@ export function computePortfolioFinancialSummary(
       bucket.otherIncomeFromPayments += collected;
     } else if (txType === 'Security Deposit') {
       if (collected > 0) {
+        const pTenantRefKey = String(p.tenantId || '').trim().toUpperCase();
         const matchedTenant =
           (p.tenantId && tenantById.get(String(p.tenantId))) ||
+          (pTenantRefKey && tenantByRef.get(pTenantRefKey)) ||
           tenantByNameUnit.get(
             `${String(p.tenantName || '').trim().toLowerCase()}::${String(p.unitNumber || '').trim().toLowerCase()}`
           );
-        if (matchedTenant && matchedTenant.id) {
-          const tKey = String(matchedTenant.id);
+        if (matchedTenant && (matchedTenant.id || matchedTenant.tenantRef)) {
+          const tKey = String(matchedTenant.id || matchedTenant.tenantRef);
           const prev = depositPaymentsByTenantKey.get(tKey);
           depositPaymentsByTenantKey.set(tKey, {
             amount: (prev?.amount || 0) + collected,
@@ -542,54 +547,47 @@ export function computePortfolioFinancialSummary(
   const processedTenantIds = new Set<string>();
 
   for (const t of tenants) {
-    const tId = String(t.id || '');
+    const tId = String(t.id || t.tenantRef || '');
     if (tId) processedTenantIds.add(tId);
 
     const txDep = tId ? depositPaymentsByTenantKey.get(tId)?.amount || 0 : 0;
     const rawSecDep = Number(t.securityDeposit || 0);
+    const explicitDeducted = Math.max(0, Number(t.depositDeductionAmount || 0));
+    const explicitReturned = Math.max(0, Number(t.depositReturnedAmount || 0));
     const depStatus = String(t.depositStatus || (rawSecDep > 0 ? 'Held' : 'Not Paid')).trim();
 
-    // If deposit was never paid and there are no paid deposit receipts for this tenant, skip
-    if (depStatus === 'Not Paid' && txDep === 0) {
+    // If deposit was never paid, no deposit receipts exist, and admin recorded no deduction or refund, skip
+    if (depStatus === 'Not Paid' && txDep === 0 && explicitDeducted <= 0 && explicitReturned <= 0) {
       continue;
     }
 
     const grossTenantDeposit = Math.max(rawSecDep, txDep);
-    if (grossTenantDeposit <= 0 && Number(t.depositReturnedAmount || 0) <= 0 && Number(t.depositDeductionAmount || 0) <= 0) {
+    if (grossTenantDeposit <= 0 && explicitReturned <= 0 && explicitDeducted <= 0) {
       continue;
     }
 
     const bucket = ensurePropBucket(t.propertyName);
 
+    // Issue 3 rule: ONLY the admin-assigned damage amount (depositDeductionAmount) may ever be deducted.
+    const tenantDeducted = explicitDeducted;
     let tenantRefunded = 0;
-    let tenantDeducted = 0;
     let tenantHeld = 0;
 
     if (depStatus === 'Returned') {
-      tenantDeducted = Math.max(0, Number(t.depositDeductionAmount || 0));
       tenantRefunded =
-        Number(t.depositReturnedAmount || 0) > 0
-          ? Number(t.depositReturnedAmount)
+        explicitReturned > 0
+          ? explicitReturned
           : Math.max(0, grossTenantDeposit - tenantDeducted);
       tenantHeld = 0;
     } else if (depStatus === 'Partially Returned') {
-      tenantRefunded = Math.max(0, Number(t.depositReturnedAmount || 0));
-      tenantDeducted =
-        Number(t.depositDeductionAmount || 0) > 0
-          ? Number(t.depositDeductionAmount)
-          : Math.max(0, grossTenantDeposit - tenantRefunded);
+      tenantRefunded = explicitReturned;
       tenantHeld = 0;
-    } else if (depStatus === 'Forfeited') {
-      tenantRefunded = 0;
-      tenantDeducted =
-        Number(t.depositDeductionAmount || 0) > 0
-          ? Number(t.depositDeductionAmount)
-          : grossTenantDeposit;
+    } else if (depStatus === 'Forfeited' || depStatus === 'Not Paid') {
+      tenantRefunded = explicitReturned;
       tenantHeld = 0;
     } else {
       // 'Held' (active deposit liability)
-      tenantDeducted = Math.max(0, Number(t.depositDeductionAmount || 0));
-      tenantRefunded = Math.max(0, Number(t.depositReturnedAmount || 0));
+      tenantRefunded = explicitReturned;
       tenantHeld = Math.max(0, grossTenantDeposit - tenantRefunded - tenantDeducted);
       if (tenantHeld > 0) {
         depositsHeldCount += 1;

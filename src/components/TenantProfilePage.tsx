@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { AnimatedCounter } from './AnimatedMetrics';
 import {
   Search,
@@ -595,9 +595,14 @@ export const TenantProfilePage: React.FC<TenantProfilePageProps> = ({
     setAddModalOpen(true);
   };
 
+  const createSubmitLockRef = useRef(false);
+  const vacateSubmitLockRef = useRef(false);
+
   // Submit Add Tenant
   const handleCreateTenantSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (createSubmitLockRef.current || saving) return;
+
     const chosenProp =
       selectedPropertyId && selectedPropertyId !== '__NEW__'
         ? properties.find((p) => p.id === selectedPropertyId)
@@ -627,6 +632,7 @@ export const TenantProfilePage: React.FC<TenantProfilePageProps> = ({
 
     const resolvedMoveInDate = newDueDate.trim() || getDefaultNairobiDateInput();
 
+    createSubmitLockRef.current = true;
     setSaving(true);
     setFormError(null);
     try {
@@ -666,6 +672,7 @@ export const TenantProfilePage: React.FC<TenantProfilePageProps> = ({
     } catch (err: any) {
       setFormError(err?.message || 'Failed to save tenant to Supabase.');
     } finally {
+      createSubmitLockRef.current = false;
       setSaving(false);
     }
   };
@@ -826,6 +833,7 @@ export const TenantProfilePage: React.FC<TenantProfilePageProps> = ({
   const handleConfirmVacateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!vacateModalTenant || !onVacateTenant) return;
+    if (vacateSubmitLockRef.current || vacatingSaving) return;
 
     const returnedNum = Math.max(0, Number(vacateReturnedAmount) || 0);
     const damageNum = vacateHasDamages ? Math.max(0, Number(vacateDamageAmount) || 0) : 0;
@@ -844,6 +852,7 @@ export const TenantProfilePage: React.FC<TenantProfilePageProps> = ({
       return;
     }
 
+    vacateSubmitLockRef.current = true;
     setVacatingSaving(true);
     setFormError(null);
     try {
@@ -865,7 +874,7 @@ export const TenantProfilePage: React.FC<TenantProfilePageProps> = ({
       setVacateModalTenant(null);
       if (hasLoggedExpense) {
         showToast(
-          `${vacatedName} marked as Vacated (${vacateDepositStatus}: KSh ${returnedNum.toLocaleString()} returned). Damage repair cost (KSh ${damageNum.toLocaleString()}) added to Expenses.`,
+          `${vacatedName} marked as Vacated (${vacateDepositStatus}: KSh ${returnedNum.toLocaleString()} returned). Only the assigned damage amount (KSh ${damageNum.toLocaleString()}) was deducted and recorded in Expenses & Other Income.`,
           'expenses'
         );
       } else {
@@ -876,6 +885,7 @@ export const TenantProfilePage: React.FC<TenantProfilePageProps> = ({
     } catch (err: any) {
       setFormError(err?.message || 'Failed to vacate tenant and settle deposit.');
     } finally {
+      vacateSubmitLockRef.current = false;
       setVacatingSaving(false);
     }
   };
@@ -2657,8 +2667,8 @@ export const TenantProfilePage: React.FC<TenantProfilePageProps> = ({
                         className="w-4 h-4 rounded accent-[#145338]"
                       />
                       <span>
-                        Save this damage repair directly into Expenses ledger for{' '}
-                        <strong>{vacateModalTenant.property}</strong>
+                        Save this damage repair directly into Expenses &amp; Other Income for{' '}
+                        <strong>{vacateModalTenant.property}</strong> (only the admin-assigned damage amount above is deducted)
                       </span>
                     </label>
                   </div>

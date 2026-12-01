@@ -805,6 +805,7 @@ export const ExpensesPage: React.FC<ExpensesPageProps> = ({
                 <option value="Marketing and Listing">Marketing and Listing</option>
                 <option value="Maintenance and Repairs">Maintenance and Repairs</option>
                 <option value="Property Management">Property Management</option>
+                <option value="Insurance & Misc">Insurance &amp; Misc</option>
               </select>
               <ChevronDown className="w-3.5 h-3.5 text-[#6E7A75] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             </div>
@@ -1046,6 +1047,7 @@ export const ExpensesPage: React.FC<ExpensesPageProps> = ({
                     <option value="Supplies">Supplies</option>
                     <option value="Property Management">Property Management</option>
                     <option value="Marketing and Listing">Marketing and Listing</option>
+                    <option value="Insurance & Misc">Insurance &amp; Misc</option>
                   </select>
                 </div>
 

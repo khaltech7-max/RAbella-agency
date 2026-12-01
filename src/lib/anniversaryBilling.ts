@@ -548,7 +548,26 @@ export function isDuplicateCyclePayment(
     if (pStart === cycle.periodStart && pEnd === cycle.periodEnd) return true;
 
     const pDue = parseBillingDateToYmd(p.dueDate || p.due_date);
-    if (pDue && pDue === cycle.periodStart) return true;
+    if (pDue && (pDue === cycle.periodStart || pDue === cycle.dueDate)) return true;
+
+    // Recognize legacy or fallback Cycle 0 monthly rent rows whose dueDate falls within the cycle window
+    // and that do not carry explicit billing period columns from a different cycle
+    const hasExplicitPeriod = Boolean(
+      pKey ||
+        parseBillingDateToYmd(p.billingPeriodStart || p.billing_period_start) ||
+        parseBillingDateToYmd(p.billingPeriodEnd || p.billing_period_end)
+    );
+    const pNoteLower = String(p.paymentNote || p.payment_note || '').trim().toLowerCase();
+    const pCodeUpper = String(p.paymentId || p.payment_code || '').trim().toUpperCase();
+    if (
+      !hasExplicitPeriod &&
+      pDue &&
+      pDue >= cycle.periodStart &&
+      pDue <= cycle.periodEnd &&
+      (pNoteLower.includes('monthly rent') || pNoteLower === '' || pCodeUpper.startsWith('LS-') || pCodeUpper.startsWith('INV-'))
+    ) {
+      return true;
+    }
 
     // Also match if payment note encodes this exact period
     const extracted = extractBillingPeriodFromPayment(p, moveInDateRaw);

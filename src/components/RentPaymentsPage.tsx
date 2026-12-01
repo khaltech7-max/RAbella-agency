@@ -343,6 +343,7 @@ export const RentPaymentsPage: React.FC<RentPaymentsPageProps> = ({
     const fin = computePortfolioFinancialSummary(
       scopedData.scopedTenants.map((t) => ({
         id: t.id || t.tenantRef,
+        tenantRef: t.tenantRef,
         name: t.name,
         unitNumber: t.unitNumber,
         propertyName: t.property,

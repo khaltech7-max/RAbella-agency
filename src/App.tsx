@@ -879,6 +879,7 @@ export default function App() {
             <DashboardPage
               currentUser={currentUser}
               payments={payments}
+              tenants={tenants}
               properties={properties}
               analytics={analytics}
               tasks={tasks}
@@ -1133,7 +1134,17 @@ export default function App() {
                     ].sort((a, b) => a.tenantRef.localeCompare(b.tenantRef));
                     const nextPayments =
                       initialPayment && initialPayment.id
-                        ? [initialPayment, ...payments]
+                        ? [
+                            initialPayment,
+                            ...payments.filter(
+                              (p) =>
+                                p.id !== initialPayment.id &&
+                                !(
+                                  initialPayment.paymentId &&
+                                  p.paymentId === initialPayment.paymentId
+                                )
+                            ),
+                          ]
                         : payments;
 
                     let incrementedUt = false;
@@ -1240,14 +1251,15 @@ export default function App() {
                     : tenants;
                   setTenants(nextTenants);
 
-                  const nextTransactions =
-                    res?.expense && res.expense.id
-                      ? [
-                          res.expense,
-                          ...transactions.filter((tx) => tx.id !== res.expense!.id),
-                        ]
-                      : transactions;
-                  if (res?.expense && res.expense.id) {
+                  const nextTransactions = Array.isArray(res?.expenses)
+                    ? res.expenses
+                    : res?.expense && res.expense.id
+                    ? [
+                        res.expense,
+                        ...transactions.filter((tx) => tx.id !== res.expense!.id),
+                      ]
+                    : transactions;
+                  if (Array.isArray(res?.expenses) || (res?.expense && res.expense.id)) {
                     setTransactions(nextTransactions);
                   }
 
