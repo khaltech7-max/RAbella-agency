@@ -293,7 +293,7 @@ export default function App() {
 
       const runFetch = (async () => {
         try {
-          const data = await rentalApi.getBootstrap();
+          const data = await rentalApi.getBootstrap(Boolean(options?.force));
 
           // If a mutation started or completed while this bootstrap fetch was in flight,
           // discard this stale snapshot and schedule a fresh sync.
@@ -586,6 +586,31 @@ export default function App() {
 
     return unsubscribe;
   }, []);
+
+  // Real-Time Database Listener (tenants, leases, payments, expenses) for instant multi-tab sync
+  useEffect(() => {
+    const sb = supabase;
+    if (!currentUser || !isSupabaseConfigured || !sb) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const triggerSync = () => {
+      if (activeMutationsCountRef.current > 0) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        void refreshDatabaseState({ silent: true, force: true });
+      }, 400);
+    };
+    const channel = sb
+      .channel('arabella_live_financial_sync')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'tenants' }, triggerSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'leases' }, triggerSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'rent_payments' }, triggerSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'expenses' }, triggerSync)
+      .subscribe();
+    return () => {
+      if (timer) clearTimeout(timer);
+      void sb.removeChannel(channel);
+    };
+  }, [currentUser, refreshDatabaseState]);
 
   const runMutation = async <T,>(
     fn: () => Promise<T>,
@@ -925,36 +950,45 @@ export default function App() {
               properties={properties}
               tenants={tenants}
               onConfirmPayment={async (id) => {
-                setPayments((prev) =>
-                  prev.map((p) =>
-                    p.id === id || (p.tenantRef && id && p.tenantRef.toUpperCase() === String(id).toUpperCase())
-                      ? { ...p, status: 'Paid' as const }
-                      : p
-                  )
+                const optimisticPayments = payments.map((p) =>
+                  p.id === id || (p.tenantRef && id && p.tenantRef.toUpperCase() === String(id).toUpperCase())
+                    ? { ...p, status: 'Paid' as const }
+                    : p
                 );
+                setPayments(optimisticPayments);
                 await runMutation(async () => {
                   const confirmed = await rentalApi.confirmPayment(id);
                   if (confirmed && confirmed.id) {
-                    setPayments((prev) => {
-                      const exists = prev.some((p) => p.id === confirmed.id);
-                      return exists
-                        ? prev.map((p) => (p.id === confirmed.id ? confirmed : p))
-                        : [confirmed, ...prev];
-                    });
-                    if (!isDepositTransaction(confirmed)) {
-                      setTenants((prev) =>
-                        prev.map((t) =>
+                    const nextPayments = payments.some((p) => p.id === confirmed.id)
+                      ? payments.map((p) => (p.id === confirmed.id ? confirmed : p))
+                      : [confirmed, ...payments];
+                    setPayments(nextPayments);
+                    const nextTenants = !isDepositTransaction(confirmed)
+                      ? tenants.map((t) =>
                           t.tenantRef && confirmed.tenantRef && t.tenantRef.toUpperCase() === confirmed.tenantRef.toUpperCase()
                             ? {
                                 ...t,
-                                status: 'Paid',
+                                status: 'Paid' as const,
                                 rentBalance: Math.max(0, t.rentBalance - Number(confirmed.amount || 0)),
                                 totalPaid: t.totalPaid + Number(confirmed.amount || 0),
                               }
                             : t
                         )
-                      );
+                      : tenants;
+                    if (!isDepositTransaction(confirmed)) {
+                      setTenants(nextTenants);
                     }
+                    setAnalytics(
+                      computeRealAnalytics(
+                        properties,
+                        unitTypes,
+                        nextTenants,
+                        nextPayments,
+                        transactions,
+                        maintenanceItems,
+                        []
+                      )
+                    );
                   }
                 });
               }}
@@ -962,12 +996,36 @@ export default function App() {
                 await runMutation(async () => {
                   const created = await rentalApi.createPayment(rec);
                   if (created && created.id) {
-                    setPayments((prev) => [created, ...prev]);
+                    const nextPayments = [created, ...payments];
+                    setPayments(nextPayments);
+                    setAnalytics(
+                      computeRealAnalytics(
+                        properties,
+                        unitTypes,
+                        tenants,
+                        nextPayments,
+                        transactions,
+                        maintenanceItems,
+                        []
+                      )
+                    );
                   }
                 });
               }}
               onDeletePayment={async (id) => {
-                setPayments((prev) => prev.filter((p) => p.id !== id));
+                const nextPayments = payments.filter((p) => p.id !== id);
+                setPayments(nextPayments);
+                setAnalytics(
+                  computeRealAnalytics(
+                    properties,
+                    unitTypes,
+                    tenants,
+                    nextPayments,
+                    transactions,
+                    maintenanceItems,
+                    []
+                  )
+                );
                 await runMutation(() => rentalApi.deletePayment(id));
               }}
               onSelectTenantRef={handleOpenTenantByRef}
@@ -1227,9 +1285,19 @@ export default function App() {
                 await runMutation(async () => {
                   const updated = await rentalApi.updateTenant(id, data);
                   if (updated && updated.id) {
-                    setTenants((prev) =>
-                      prev.map((t) =>
-                        t.id === updated.id || t.tenantRef === updated.tenantRef ? updated : t
+                    const nextTenants = tenants.map((t) =>
+                      t.id === updated.id || t.tenantRef === updated.tenantRef ? updated : t
+                    );
+                    setTenants(nextTenants);
+                    setAnalytics(
+                      computeRealAnalytics(
+                        properties,
+                        unitTypes,
+                        nextTenants,
+                        payments,
+                        transactions,
+                        maintenanceItems,
+                        []
                       )
                     );
                   }
@@ -1349,8 +1417,18 @@ export default function App() {
                 }, { awaitSync: true });
               }}
               onDeleteTenant={async (id) => {
-                setTenants((prev) =>
-                  prev.filter((t) => t.id !== id && t.tenantRef !== id)
+                const nextTenants = tenants.filter((t) => t.id !== id && t.tenantRef !== id);
+                setTenants(nextTenants);
+                setAnalytics(
+                  computeRealAnalytics(
+                    properties,
+                    unitTypes,
+                    nextTenants,
+                    payments,
+                    transactions,
+                    maintenanceItems,
+                    []
+                  )
                 );
                 await runMutation(() => rentalApi.deleteTenant(id), { awaitSync: true });
               }}
@@ -1358,17 +1436,25 @@ export default function App() {
                 await runMutation(async () => {
                   const confirmed = await rentalApi.confirmPayment(tenantRef);
                   if (confirmed && confirmed.id) {
-                    setPayments((prev) => {
-                      const exists = prev.some((p) => p.id === confirmed.id);
-                      return exists
-                        ? prev.map((p) => (p.id === confirmed.id ? confirmed : p))
-                        : [confirmed, ...prev];
-                    });
-                    setTenants((prev) =>
-                      prev.map((t) =>
-                        t.tenantRef && tenantRef && t.tenantRef.toUpperCase() === String(tenantRef).toUpperCase()
-                          ? { ...t, status: 'Paid', rentBalance: 0, totalPaid: t.totalPaid + Number(confirmed.amount || 0) }
-                          : t
+                    const nextPayments = payments.some((p) => p.id === confirmed.id)
+                      ? payments.map((p) => (p.id === confirmed.id ? confirmed : p))
+                      : [confirmed, ...payments];
+                    setPayments(nextPayments);
+                    const nextTenants = tenants.map((t) =>
+                      t.tenantRef && tenantRef && t.tenantRef.toUpperCase() === String(tenantRef).toUpperCase()
+                        ? { ...t, status: 'Paid' as const, rentBalance: 0, totalPaid: t.totalPaid + Number(confirmed.amount || 0) }
+                        : t
+                    );
+                    setTenants(nextTenants);
+                    setAnalytics(
+                      computeRealAnalytics(
+                        properties,
+                        unitTypes,
+                        nextTenants,
+                        nextPayments,
+                        transactions,
+                        maintenanceItems,
+                        []
                       )
                     );
                   }
@@ -1546,17 +1632,43 @@ export default function App() {
             <ExpensesPage
               transactions={transactions}
               properties={properties}
+              tenants={tenants}
+              payments={payments}
               analytics={analytics}
               onAddTransaction={async (tx) => {
                 await runMutation(async () => {
                   const created = await rentalApi.createExpense(tx);
                   if (created && created.id) {
-                    setTransactions((prev) => [created, ...prev]);
+                    const nextTx = [created, ...transactions];
+                    setTransactions(nextTx);
+                    setAnalytics(
+                      computeRealAnalytics(
+                        properties,
+                        unitTypes,
+                        tenants,
+                        payments,
+                        nextTx,
+                        maintenanceItems,
+                        []
+                      )
+                    );
                   }
                 });
               }}
               onDeleteTransaction={async (id) => {
-                setTransactions((prev) => prev.filter((tx) => tx.id !== id));
+                const nextTx = transactions.filter((tx) => tx.id !== id);
+                setTransactions(nextTx);
+                setAnalytics(
+                  computeRealAnalytics(
+                    properties,
+                    unitTypes,
+                    tenants,
+                    payments,
+                    nextTx,
+                    maintenanceItems,
+                    []
+                  )
+                );
                 await runMutation(() => rentalApi.deleteExpense(id));
               }}
               globalSearch={globalSearch}

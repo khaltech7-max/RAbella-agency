@@ -58,6 +58,7 @@ import {
 import { useThemePalette } from '../lib/useThemeState';
 import {
   classifyPaymentTransaction,
+  computePortfolioFinancialSummary,
   getCollectedPaymentAmount,
   getOutstandingPaymentAmount,
   isDepositTransaction,
@@ -238,56 +239,98 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       ? Number(((analytics.pendingRentCount / totalPaymentsCount) * 100).toFixed(1))
       : 0;
 
-  // Compute live fallback financial metrics if analytics object comes from an older payload
-  const fallbackRentCollected = payments
-    .filter((p) => isRentTransaction(p))
-    .reduce((s, p) => s + getCollectedPaymentAmount(p), 0);
-  const fallbackDepositDeductions = tenants.reduce(
-    (s, t) => s + Math.max(0, Number(t.depositDeductionAmount || 0)),
-    0
-  );
-  const fallbackOtherIncome =
-    payments
-      .filter((p) => isOtherIncomeTransaction(p))
-      .reduce((s, p) => s + getCollectedPaymentAmount(p), 0) +
-    fallbackDepositDeductions;
-  const fallbackDepositsReceived = payments
-    .filter((p) => isDepositTransaction(p))
-    .reduce((s, p) => s + getCollectedPaymentAmount(p), 0);
-  const fallbackOutstandingRent = payments
-    .filter((p) => isRentTransaction(p))
-    .reduce((s, p) => s + getOutstandingPaymentAmount(p), 0);
+  // Compute live portfolio summary from current tenants & payments so UI updates in realtime
+  const hasLiveRecords = tenants.length > 0 || payments.length > 0;
+  const liveSummary = hasLiveRecords
+    ? computePortfolioFinancialSummary(
+        tenants.map((t) => ({
+          id: t.id || t.tenantRef,
+          tenantRef: t.tenantRef,
+          name: t.name,
+          unitNumber: t.unitNumber,
+          propertyName: t.property,
+          status: t.tenancyStatus === 'Vacated' ? 'Past' : 'Active',
+          monthlyRent: t.monthlyRent,
+          securityDeposit: t.securityDeposit,
+          depositStatus: t.depositStatus,
+          depositReturnedAmount: t.depositReturnedAmount,
+          depositDeductionAmount: t.depositDeductionAmount,
+          rentBalance: t.rentBalance,
+        })),
+        payments.map((p) => ({
+          id: p.id,
+          invoiceId: p.paymentId,
+          tenantId: p.tenantRef,
+          tenantName: p.tenantName,
+          unitNumber: p.unitNumber,
+          propertyName: p.property,
+          notes: p.paymentNote,
+          transactionType: p.transactionType,
+          amount: p.amount,
+          amountPaid: p.amountPaid,
+          balanceDue: p.balanceDue,
+          status: p.status,
+        })),
+        [],
+        properties.map((pr) => ({
+          id: pr.id,
+          name: pr.name,
+          codePrefix: pr.codePrefix,
+        }))
+      )
+    : null;
 
-  const rentCollectedAmount =
-    analytics.rentCollected !== undefined
-      ? analytics.rentCollected
-      : analytics.totalRentRevenue || fallbackRentCollected;
-  const depositDeductionsAmount =
-    analytics.depositDeductions !== undefined
-      ? analytics.depositDeductions
-      : fallbackDepositDeductions;
-  const otherIncomeAmount =
-    analytics.otherIncome !== undefined
-      ? Math.max(analytics.otherIncome, depositDeductionsAmount)
-      : fallbackOtherIncome;
-  const totalRevenueAmount =
-    analytics.totalRevenue !== undefined
-      ? analytics.totalRevenue
-      : rentCollectedAmount + otherIncomeAmount;
-  const depositsHeldAmount =
-    analytics.depositsHeld !== undefined
-      ? analytics.depositsHeld
-      : fallbackDepositsReceived;
-  const depositsRefundedAmount = analytics.depositsRefunded || 0;
-  const depositsHeldCount = analytics.depositsHeldCount || 0;
-  const totalMoneyReceivedAmount =
-    analytics.totalMoneyReceived !== undefined
-      ? analytics.totalMoneyReceived
-      : rentCollectedAmount + (otherIncomeAmount - depositDeductionsAmount) + (analytics.depositsReceived ?? depositsHeldAmount);
-  const outstandingRentAmount =
-    analytics.outstandingRent !== undefined
-      ? analytics.outstandingRent
-      : fallbackOutstandingRent;
+  const rentCollectedAmount = liveSummary
+    ? liveSummary.rentCollected
+    : analytics.rentCollected !== undefined
+    ? analytics.rentCollected
+    : analytics.totalRentRevenue ||
+      payments
+        .filter((p) => isRentTransaction(p))
+        .reduce((s, p) => s + getCollectedPaymentAmount(p), 0);
+  const depositDeductionsAmount = liveSummary
+    ? liveSummary.depositDeductions
+    : analytics.depositDeductions ?? 0;
+  const otherIncomeAmount = liveSummary
+    ? liveSummary.otherIncome
+    : analytics.otherIncome !== undefined
+    ? Math.max(analytics.otherIncome, depositDeductionsAmount)
+    : payments
+        .filter((p) => isOtherIncomeTransaction(p))
+        .reduce((s, p) => s + getCollectedPaymentAmount(p), 0) +
+      depositDeductionsAmount;
+  const totalRevenueAmount = liveSummary
+    ? liveSummary.totalRevenue
+    : analytics.totalRevenue !== undefined
+    ? analytics.totalRevenue
+    : rentCollectedAmount + otherIncomeAmount;
+  const depositsHeldAmount = liveSummary
+    ? liveSummary.depositsHeld
+    : analytics.depositsHeld !== undefined
+    ? analytics.depositsHeld
+    : payments
+        .filter((p) => isDepositTransaction(p))
+        .reduce((s, p) => s + getCollectedPaymentAmount(p), 0);
+  const depositsRefundedAmount = liveSummary
+    ? liveSummary.depositsRefunded
+    : analytics.depositsRefunded || 0;
+  const depositsHeldCount = liveSummary
+    ? liveSummary.depositsHeldCount
+    : analytics.depositsHeldCount || 0;
+  const totalMoneyReceivedAmount = liveSummary
+    ? liveSummary.totalMoneyReceived
+    : analytics.totalMoneyReceived !== undefined
+    ? analytics.totalMoneyReceived
+    : rentCollectedAmount +
+      (otherIncomeAmount - depositDeductionsAmount) +
+      (analytics.depositsReceived ?? depositsHeldAmount);
+  const outstandingRentAmount = liveSummary
+    ? liveSummary.outstandingRent
+    : analytics.outstandingRent !== undefined
+    ? analytics.outstandingRent
+    : payments
+        .filter((p) => isRentTransaction(p))
+        .reduce((s, p) => s + getOutstandingPaymentAmount(p), 0);
   const overdueRentCount =
     analytics.overdueRentCount !== undefined
       ? analytics.overdueRentCount

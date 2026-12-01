@@ -39,12 +39,17 @@ import {
   ExpenseTransaction,
   DashboardAnalytics,
   PropertyRecord,
+  TenantProfile,
+  RentPaymentRecord,
 } from '../data/rentalData';
 import { useThemePalette } from '../lib/useThemeState';
+import { computePortfolioFinancialSummary } from '../lib/paymentClassification';
 
 interface ExpensesPageProps {
   transactions: ExpenseTransaction[];
   properties: PropertyRecord[];
+  tenants?: TenantProfile[];
+  payments?: RentPaymentRecord[];
   analytics: DashboardAnalytics;
   onAddTransaction: (tx: Partial<ExpenseTransaction>) => Promise<void>;
   onDeleteTransaction: (id: string) => Promise<void>;
@@ -55,6 +60,8 @@ interface ExpensesPageProps {
 export const ExpensesPage: React.FC<ExpensesPageProps> = ({
   transactions,
   properties,
+  tenants = [],
+  payments = [],
   analytics,
   onAddTransaction,
   onDeleteTransaction,
@@ -117,26 +124,91 @@ export const ExpensesPage: React.FC<ExpensesPageProps> = ({
       ? analytics.expenseBreakdown
       : analytics.incomeBreakdown;
 
-  const rentCollectedVal =
-    analytics.rentCollected !== undefined
-      ? analytics.rentCollected
-      : analytics.totalRentRevenue || 0;
-  const otherIncomeVal = analytics.otherIncome || 0;
-  const depositDeductionsVal = analytics.depositDeductions || 0;
-  const totalRevenueVal =
-    analytics.totalRevenue !== undefined
-      ? analytics.totalRevenue
-      : analytics.totalIncome ?? rentCollectedVal + otherIncomeVal;
-  const depositsHeldVal = analytics.depositsHeld || 0;
-  const depositsReceivedVal = analytics.depositsReceived ?? depositsHeldVal;
-  const depositsRefundedVal = analytics.depositsRefunded || 0;
-  const depositsHeldCount = analytics.depositsHeldCount || 0;
-  const totalMoneyReceivedVal =
-    analytics.totalMoneyReceived !== undefined
-      ? analytics.totalMoneyReceived
-      : rentCollectedVal + (otherIncomeVal - depositDeductionsVal) + depositsReceivedVal;
-  const outstandingRentVal = analytics.outstandingRent || 0;
-  const propertyFinancials = analytics.propertyFinancials || [];
+  const hasLivePortfolio = tenants.length > 0 || payments.length > 0;
+  const liveSummary = hasLivePortfolio
+    ? computePortfolioFinancialSummary(
+        tenants.map((t) => ({
+          id: t.id || t.tenantRef,
+          tenantRef: t.tenantRef,
+          name: t.name,
+          unitNumber: t.unitNumber,
+          propertyName: t.property,
+          status: t.tenancyStatus === 'Vacated' ? 'Past' : 'Active',
+          monthlyRent: t.monthlyRent,
+          securityDeposit: t.securityDeposit,
+          depositStatus: t.depositStatus,
+          depositReturnedAmount: t.depositReturnedAmount,
+          depositDeductionAmount: t.depositDeductionAmount,
+          rentBalance: t.rentBalance,
+        })),
+        payments.map((p) => ({
+          id: p.id,
+          invoiceId: p.paymentId,
+          tenantId: p.tenantRef,
+          tenantName: p.tenantName,
+          unitNumber: p.unitNumber,
+          propertyName: p.property,
+          notes: p.paymentNote,
+          transactionType: p.transactionType,
+          amount: p.amount,
+          amountPaid: p.amountPaid,
+          balanceDue: p.balanceDue,
+          status: p.status,
+        })),
+        transactions.map((ex) => ({
+          id: ex.id,
+          propertyName: ex.property,
+          amount: ex.amount,
+          category: ex.category,
+        })),
+        properties.map((pr) => ({
+          id: pr.id,
+          name: pr.name,
+          codePrefix: pr.codePrefix,
+        }))
+      )
+    : null;
+
+  const rentCollectedVal = liveSummary
+    ? liveSummary.rentCollected
+    : analytics.rentCollected !== undefined
+    ? analytics.rentCollected
+    : analytics.totalRentRevenue || 0;
+  const otherIncomeVal = liveSummary
+    ? liveSummary.otherIncome
+    : analytics.otherIncome || 0;
+  const depositDeductionsVal = liveSummary
+    ? liveSummary.depositDeductions
+    : analytics.depositDeductions || 0;
+  const totalRevenueVal = liveSummary
+    ? liveSummary.totalRevenue
+    : analytics.totalRevenue !== undefined
+    ? analytics.totalRevenue
+    : analytics.totalIncome ?? rentCollectedVal + otherIncomeVal;
+  const depositsHeldVal = liveSummary
+    ? liveSummary.depositsHeld
+    : analytics.depositsHeld || 0;
+  const depositsReceivedVal = liveSummary
+    ? liveSummary.depositsReceived
+    : analytics.depositsReceived ?? depositsHeldVal;
+  const depositsRefundedVal = liveSummary
+    ? liveSummary.depositsRefunded
+    : analytics.depositsRefunded || 0;
+  const depositsHeldCount = liveSummary
+    ? liveSummary.depositsHeldCount
+    : analytics.depositsHeldCount || 0;
+  const totalMoneyReceivedVal = liveSummary
+    ? liveSummary.totalMoneyReceived
+    : analytics.totalMoneyReceived !== undefined
+    ? analytics.totalMoneyReceived
+    : rentCollectedVal + (otherIncomeVal - depositDeductionsVal) + depositsReceivedVal;
+  const outstandingRentVal = liveSummary
+    ? liveSummary.outstandingRent
+    : analytics.outstandingRent || 0;
+  const propertyFinancials =
+    liveSummary && liveSummary.propertyFinancials.length > 0
+      ? liveSummary.propertyFinancials
+      : analytics.propertyFinancials || [];
   const totalIncomeVal = totalRevenueVal;
 
   const handleDownload = (tx: ExpenseTransaction) => {

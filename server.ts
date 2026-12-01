@@ -4456,13 +4456,17 @@ async function fetchFullDatabaseState(forceRefresh = false) {
       }
     }
     const isVacated =
-      t.tenancy_status === "Vacated" ||
+      String(t.tenancy_status || "").trim().toLowerCase() === "vacated" ||
+      String(t.on_time_streak || "").trim().toLowerCase() === "vacated" ||
       embeddedSettlement?.tenancyStatus === "Vacated" ||
       lease.is_active === false;
     const securityDepositNum = Number(t.security_deposit || 0);
+    const rawTenantDepStatus = t.deposit_status ? String(t.deposit_status).trim() : "";
+    const settlementDepStatus = embeddedSettlement?.depositStatus ? String(embeddedSettlement.depositStatus).trim() : "";
     const resolvedDepositStatus =
-      t.deposit_status ||
-      embeddedSettlement?.depositStatus ||
+      (isVacated && settlementDepStatus && (!rawTenantDepStatus || rawTenantDepStatus === "Held")
+        ? settlementDepStatus
+        : rawTenantDepStatus || settlementDepStatus) ||
       (isVacated
         ? Number(embeddedSettlement?.depositReturnedAmount || 0) > 0
           ? Number(embeddedSettlement?.depositDeductionAmount || 0) > 0
@@ -6715,10 +6719,12 @@ async function createApp() {
   });
   app.get("/api/bootstrap", async (req, res) => {
     try {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      const forceRefresh = req.query.force === "1" || req.query.force === "true";
       const reqUserId = req.currentUser?.id || "";
       const reqUserEmail = req.currentUser?.email || "";
       const [state, allSmsLogs, smsSettings, allEmailLogs, emailSettings, systemSettings, userPreferences] = await Promise.all([
-        fetchFullDatabaseState(),
+        fetchFullDatabaseState(forceRefresh),
         getSmsLogsHistory().catch(() => []),
         getSmsNotificationSettings().catch(() => null),
         getEmailLogsHistory().catch(() => []),
@@ -8456,7 +8462,7 @@ async function createApp() {
 
     const resolveStatus = (heldAmount: number) => {
       const requested = String(depositStatus || "");
-      if (["Returned", "Partially Returned", "Forfeited", "Not Paid"].includes(requested)) {
+      if (["Held", "Returned", "Partially Returned", "Forfeited", "Not Paid"].includes(requested)) {
         return requested;
       }
       if (!depositReturned && returnedNum <= 0) {
@@ -8540,6 +8546,19 @@ async function createApp() {
           })
           .eq("id", t2.id);
         tVacErr = coreVacRes.error;
+      }
+      if (tVacErr) {
+        const depColsRes = await supabaseAdmin
+          .from("tenants")
+          .update({
+            on_time_streak: "Vacated",
+            deposit_status: finalDepositStatus,
+            deposit_returned_amount: returnedNum,
+            deposit_deduction_amount: damageNum,
+            deposit_damage_notes: cleanDamageNotes,
+          })
+          .eq("id", t2.id);
+        tVacErr = depColsRes.error;
       }
       if (tVacErr) {
         await supabaseAdmin.from("tenants").update({ on_time_streak: "Vacated" }).eq("id", t2.id);

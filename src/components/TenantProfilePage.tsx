@@ -93,7 +93,7 @@ interface TenantProfilePageProps {
     payload: {
       vacatedAt?: string;
       depositReturned: boolean;
-      depositStatus?: 'Returned' | 'Partially Returned' | 'Forfeited' | 'Not Paid';
+      depositStatus?: 'Held' | 'Returned' | 'Partially Returned' | 'Forfeited' | 'Not Paid';
       depositReturnedAmount: number;
       hasDamages: boolean;
       damageAmount: number;
@@ -333,7 +333,7 @@ export const TenantProfilePage: React.FC<TenantProfilePageProps> = ({
   const [vacateModalTenant, setVacateModalTenant] = useState<TenantProfile | null>(null);
   const [vacateDate, setVacateDate] = useState(getDefaultNairobiDateInput);
   const [vacateDepositStatus, setVacateDepositStatus] = useState<
-    'Returned' | 'Partially Returned' | 'Forfeited' | 'Not Paid'
+    'Held' | 'Returned' | 'Partially Returned' | 'Forfeited' | 'Not Paid'
   >('Returned');
   const [vacateReturnedAmount, setVacateReturnedAmount] = useState<string>('');
   const [vacateReturnedConfirmed, setVacateReturnedConfirmed] = useState(false);
@@ -558,11 +558,23 @@ export const TenantProfilePage: React.FC<TenantProfilePageProps> = ({
   const totalTenantsCount = tenants.length;
   const activeTenantsCount = activeTenantsList.length;
   const vacatedTotal = tenants.filter((t) => t.tenancyStatus === 'Vacated').length;
-  const totalDepositsHeld = activeTenantsList.reduce(
-    (sum, t) =>
-      sum + (t.depositStatus !== 'Not Paid' ? Number(t.securityDeposit || 0) : 0),
-    0
-  );
+  const totalDepositsHeld = tenants.reduce((sum, t) => {
+    const depStatus = String(
+      t.depositStatus || (Number(t.securityDeposit || 0) > 0 ? 'Held' : 'Not Paid')
+    ).trim();
+    if (
+      depStatus === 'Returned' ||
+      depStatus === 'Partially Returned' ||
+      depStatus === 'Forfeited' ||
+      depStatus === 'Not Paid'
+    ) {
+      return sum;
+    }
+    const gross = Math.max(0, Number(t.securityDeposit || 0));
+    const returned = Math.max(0, Number(t.depositReturnedAmount || 0));
+    const deducted = Math.max(0, Number(t.depositDeductionAmount || 0));
+    return sum + Math.max(0, gross - returned - deducted);
+  }, 0);
   const clearedTotal = activeTenantsList.filter(
     (t) => t.status === 'Paid' && (t.rentBalance ?? 0) <= 0
   ).length;
@@ -1360,36 +1372,57 @@ export const TenantProfilePage: React.FC<TenantProfilePageProps> = ({
 
                                 {/* Security Deposit Column */}
                                 <td className="py-3.5 px-3 whitespace-nowrap tabular-nums">
-                                  <div className="space-y-1">
-                                    <p className="font-bold text-[#172B25]">
-                                      KSh {depositAmt.toLocaleString()}
-                                    </p>
-                                    <span
-                                      className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold border ${
-                                        depStatus === 'Returned'
-                                          ? 'bg-[#E0F2FE] text-[#0369A1] border-[#BAE6FD]'
-                                          : depStatus === 'Partially Returned'
-                                          ? 'bg-[#FEF3C7] text-[#92400E] border-[#FDE68A]'
-                                          : depStatus === 'Forfeited'
-                                          ? 'bg-[#FDE6E6] text-[#B91C1C] border-[#F8CACA]'
-                                          : depStatus === 'Held'
-                                          ? 'bg-[#D9F5E7] text-[#145338] border-[#BCEAD2]'
-                                          : 'bg-[#F5F7F6] text-[#7B8983] border-[#E7ECE9]'
-                                      }`}
-                                    >
-                                      {depStatus}
-                                    </span>
-                                    {(t.depositReturnedAmount ?? 0) > 0 && (
-                                      <p className="text-[10px] font-medium text-[#0369A1]">
-                                        Returned: KSh {(t.depositReturnedAmount ?? 0).toLocaleString()}
-                                      </p>
-                                    )}
-                                    {(t.depositDeductionAmount ?? 0) > 0 && (
-                                      <p className="text-[10px] font-semibold text-[#B91C1C]">
-                                        Damage: -KSh {(t.depositDeductionAmount ?? 0).toLocaleString()}
-                                      </p>
-                                    )}
-                                  </div>
+                                  {(() => {
+                                    const remainingHeld =
+                                      depStatus === 'Returned' ||
+                                      depStatus === 'Partially Returned' ||
+                                      depStatus === 'Forfeited' ||
+                                      depStatus === 'Not Paid'
+                                        ? 0
+                                        : Math.max(
+                                            0,
+                                            depositAmt -
+                                              Number(t.depositReturnedAmount || 0) -
+                                              Number(t.depositDeductionAmount || 0)
+                                          );
+                                    return (
+                                      <div className="space-y-1">
+                                        <p className="font-bold text-[#172B25]">
+                                          KSh {depositAmt.toLocaleString()}
+                                        </p>
+                                        <span
+                                          className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                                            depStatus === 'Returned'
+                                              ? 'bg-[#E0F2FE] text-[#0369A1] border-[#BAE6FD]'
+                                              : depStatus === 'Partially Returned'
+                                              ? 'bg-[#FEF3C7] text-[#92400E] border-[#FDE68A]'
+                                              : depStatus === 'Forfeited'
+                                              ? 'bg-[#FDE6E6] text-[#B91C1C] border-[#F8CACA]'
+                                              : depStatus === 'Held'
+                                              ? 'bg-[#D9F5E7] text-[#145338] border-[#BCEAD2]'
+                                              : 'bg-[#F5F7F6] text-[#7B8983] border-[#E7ECE9]'
+                                          }`}
+                                        >
+                                          {depStatus}
+                                        </span>
+                                        {(isVacated || remainingHeld !== depositAmt) && (
+                                          <p className="text-[10px] font-semibold text-[#145338]">
+                                            Held: KSh {remainingHeld.toLocaleString()}
+                                          </p>
+                                        )}
+                                        {(t.depositReturnedAmount ?? 0) > 0 && (
+                                          <p className="text-[10px] font-medium text-[#0369A1]">
+                                            Returned: KSh {(t.depositReturnedAmount ?? 0).toLocaleString()}
+                                          </p>
+                                        )}
+                                        {(t.depositDeductionAmount ?? 0) > 0 && (
+                                          <p className="text-[10px] font-semibold text-[#B91C1C]">
+                                            Damage / Fee: -KSh {(t.depositDeductionAmount ?? 0).toLocaleString()}
+                                          </p>
+                                        )}
+                                      </div>
+                                    );
+                                  })()}
                                 </td>
 
                                 {/* Rent Balance Status Badge */}
@@ -2286,6 +2319,24 @@ export const TenantProfilePage: React.FC<TenantProfilePageProps> = ({
                         <strong>KSh {profileModalTenant.securityDeposit.toLocaleString()}</strong>{' '}
                         <span className="font-semibold text-[#145338]">({depStatus})</span>
                       </div>
+                      <div>
+                        <span className="text-[#7B8983]">Deposit Currently Held:</span>{' '}
+                        <strong className="text-[#145338]">
+                          KSh{' '}
+                          {(depStatus === 'Returned' ||
+                          depStatus === 'Partially Returned' ||
+                          depStatus === 'Forfeited' ||
+                          depStatus === 'Not Paid'
+                            ? 0
+                            : Math.max(
+                                0,
+                                Number(profileModalTenant.securityDeposit || 0) -
+                                  Number(profileModalTenant.depositReturnedAmount || 0) -
+                                  Number(profileModalTenant.depositDeductionAmount || 0)
+                              )
+                          ).toLocaleString()}
+                        </strong>
+                      </div>
                       {(profileModalTenant.depositReturnedAmount ?? 0) > 0 && (
                         <div>
                           <span className="text-[#7B8983]">Deposit Returned:</span>{' '}
@@ -2296,7 +2347,7 @@ export const TenantProfilePage: React.FC<TenantProfilePageProps> = ({
                       )}
                       {(profileModalTenant.depositDeductionAmount ?? 0) > 0 && (
                         <div>
-                          <span className="text-[#7B8983]">Damage Deducted:</span>{' '}
+                          <span className="text-[#7B8983]">Damage Deducted (Other Income &amp; Expenses):</span>{' '}
                           <strong className="text-[#B91C1C]">
                             KSh {(profileModalTenant.depositDeductionAmount ?? 0).toLocaleString()}
                           </strong>
@@ -2500,45 +2551,65 @@ export const TenantProfilePage: React.FC<TenantProfilePageProps> = ({
             {(() => {
               const held = Number(vacateModalTenant.securityDeposit || 0);
               const dmg = vacateHasDamages ? Math.max(0, Number(vacateDamageAmount) || 0) : 0;
+              const retNum = Math.max(0, Number(vacateReturnedAmount) || 0);
               const suggestedRefund = Math.max(0, held - dmg);
+              const projectedHeldAfter =
+                vacateDepositStatus === 'Held'
+                  ? Math.max(0, held - retNum - dmg)
+                  : 0;
               return (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 rounded-2xl bg-[#F5F7F6] border border-[#E7ECE9] text-xs">
-                  <div>
-                    <p className="text-[11px] text-[#7B8983]">Deposit Held</p>
-                    <p className="text-sm font-bold text-[#172B25] tabular-nums">
-                      KSh {held.toLocaleString()}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[11px] text-[#7B8983]">Damage / Repairs</p>
-                    <p className="text-sm font-bold text-[#B91C1C] tabular-nums">
-                      - KSh {dmg.toLocaleString()}
-                    </p>
-                  </div>
-                  <div className="flex flex-col justify-between">
+                <div className="space-y-2.5 p-3.5 rounded-2xl bg-[#F5F7F6] border border-[#E7ECE9] text-xs">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div>
-                      <p className="text-[11px] text-[#7B8983]">Suggested Refund</p>
-                      <p className="text-sm font-bold text-[#145338] tabular-nums">
-                        KSh {suggestedRefund.toLocaleString()}
+                      <p className="text-[11px] text-[#7B8983]">Current Deposit Held</p>
+                      <p className="text-sm font-bold text-[#172B25] tabular-nums">
+                        KSh {held.toLocaleString()}
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setVacateReturnedAmount(String(suggestedRefund));
-                        if (suggestedRefund === 0) {
-                          setVacateDepositStatus('Forfeited');
-                          setVacateReturnedConfirmed(false);
-                        } else if (dmg > 0 || suggestedRefund < held) {
-                          setVacateDepositStatus('Partially Returned');
-                        } else {
-                          setVacateDepositStatus('Returned');
-                        }
-                      }}
-                      className="mt-1 self-start text-[10.5px] font-bold text-[#145338] underline hover:no-underline cursor-pointer"
-                    >
-                      Use Net Refund Amount
-                    </button>
+                    <div>
+                      <p className="text-[11px] text-[#7B8983]">Damage / Repairs (Deduction)</p>
+                      <p className="text-sm font-bold text-[#B91C1C] tabular-nums">
+                        - KSh {dmg.toLocaleString()}
+                      </p>
+                    </div>
+                    <div className="flex flex-col justify-between">
+                      <div>
+                        <p className="text-[11px] text-[#7B8983]">Suggested Refund</p>
+                        <p className="text-sm font-bold text-[#145338] tabular-nums">
+                          KSh {suggestedRefund.toLocaleString()}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVacateReturnedAmount(String(suggestedRefund));
+                          if (suggestedRefund === 0) {
+                            setVacateDepositStatus(held > 0 ? 'Forfeited' : 'Not Paid');
+                            setVacateReturnedConfirmed(false);
+                          } else if (dmg > 0 || suggestedRefund < held) {
+                            setVacateDepositStatus('Partially Returned');
+                          } else {
+                            setVacateDepositStatus('Returned');
+                          }
+                        }}
+                        className="mt-1 self-start text-[10.5px] font-bold text-[#145338] underline hover:no-underline cursor-pointer"
+                      >
+                        Use Net Refund Amount
+                      </button>
+                    </div>
+                  </div>
+                  <div className="pt-2 border-t border-[#E7ECE9] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="text-[#46544E]">
+                      Deposits Held After Vacate:{' '}
+                      <strong className="text-[#0369A1] tabular-nums">
+                        KSh {projectedHeldAfter.toLocaleString()}
+                      </strong>
+                    </span>
+                    {dmg > 0 && (
+                      <span className="text-[#354B14] font-semibold tabular-nums">
+                        Other Income / Fee &amp; Deposit Deduction: +KSh {dmg.toLocaleString()}
+                      </span>
+                    )}
                   </div>
                 </div>
               );
@@ -2689,11 +2760,25 @@ export const TenantProfilePage: React.FC<TenantProfilePageProps> = ({
                     </label>
                     <select
                       value={vacateDepositStatus}
-                      onChange={(e) => setVacateDepositStatus(e.target.value as any)}
+                      onChange={(e) => {
+                        const nextSt = e.target.value as any;
+                        setVacateDepositStatus(nextSt);
+                        if (nextSt === 'Held' || nextSt === 'Forfeited' || nextSt === 'Not Paid') {
+                          setVacateReturnedAmount('0');
+                        } else if (nextSt === 'Returned') {
+                          const held = Number(vacateModalTenant.securityDeposit || 0);
+                          setVacateReturnedAmount(String(held));
+                        } else if (nextSt === 'Partially Returned') {
+                          const held = Number(vacateModalTenant.securityDeposit || 0);
+                          const dmg = vacateHasDamages ? Math.max(0, Number(vacateDamageAmount) || 0) : 0;
+                          setVacateReturnedAmount(String(Math.max(0, held - dmg)));
+                        }
+                      }}
                       className="w-full px-3 py-2 rounded-xl bg-white border border-[#E7ECE9] text-xs font-semibold text-[#172B25]"
                     >
-                      <option value="Returned">Returned to Tenant</option>
+                      <option value="Returned">Returned to Tenant (Full Refund)</option>
                       <option value="Partially Returned">Partially Returned (Damages Deducted)</option>
+                      <option value="Held">Held (Deduct Damages, Hold Remainder)</option>
                       <option value="Forfeited">Forfeited / Not Returned</option>
                       <option value="Not Paid">Not Paid / No Deposit Held</option>
                     </select>
@@ -2727,6 +2812,12 @@ export const TenantProfilePage: React.FC<TenantProfilePageProps> = ({
                 </label>
               </div>
             </div>
+
+            {formError && (
+              <div className="p-3 rounded-xl bg-[#FDE6E6] text-[#B91C1C] text-xs font-medium">
+                {formError}
+              </div>
+            )}
 
             <div className="pt-3 flex justify-end gap-2.5 border-t border-[#E7ECE9]">
               <button

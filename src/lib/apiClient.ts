@@ -1283,12 +1283,20 @@ async function fetchBootstrapFromSupabase(): Promise<BootstrapPayload> {
       }
     }
     const isVacated =
-      t.tenancy_status === 'Vacated' ||
+      String(t.tenancy_status || '').trim().toLowerCase() === 'vacated' ||
+      String(t.on_time_streak || '').trim().toLowerCase() === 'vacated' ||
       embeddedSettlement?.tenancyStatus === 'Vacated' ||
       lease.is_active === false;
     const securityDepositNum = Number(t.security_deposit || 0);
-    const resolvedDepositStatus = (t.deposit_status ||
-      embeddedSettlement?.depositStatus ||
+    const rawTenantDepStatus = t.deposit_status ? String(t.deposit_status).trim() : '';
+    const settlementDepStatus = embeddedSettlement?.depositStatus
+      ? String(embeddedSettlement.depositStatus).trim()
+      : '';
+    const resolvedDepositStatus = ((isVacated &&
+    settlementDepStatus &&
+    (!rawTenantDepStatus || rawTenantDepStatus === 'Held')
+      ? settlementDepStatus
+      : rawTenantDepStatus || settlementDepStatus) ||
       (isVacated
         ? Number(embeddedSettlement?.depositReturnedAmount || 0) > 0
           ? Number(embeddedSettlement?.depositDeductionAmount || 0) > 0
@@ -2280,10 +2288,11 @@ export interface BootstrapPayload {
 }
 
 export const rentalApi = {
-  getBootstrap: async (): Promise<BootstrapPayload> => {
+  getBootstrap: async (force = false): Promise<BootstrapPayload> => {
+    const bootstrapPath = force ? '/api/bootstrap?force=1' : '/api/bootstrap';
     let apiData: BootstrapPayload | null = null;
     try {
-      apiData = await apiRequest<BootstrapPayload>('/api/bootstrap');
+      apiData = await apiRequest<BootstrapPayload>(bootstrapPath);
       if (
         apiData &&
         (apiData.properties.length > 0 ||
@@ -2314,7 +2323,7 @@ export const rentalApi = {
       if (apiData) {
         return apiData;
       }
-      return await apiRequest<BootstrapPayload>('/api/bootstrap');
+      return await apiRequest<BootstrapPayload>(bootstrapPath);
     }
   },
 
@@ -5173,7 +5182,7 @@ export const rentalApi = {
     payload: {
       vacatedAt?: string;
       depositReturned: boolean;
-      depositStatus?: 'Returned' | 'Partially Returned' | 'Forfeited' | 'Not Paid';
+      depositStatus?: 'Held' | 'Returned' | 'Partially Returned' | 'Forfeited' | 'Not Paid';
       depositReturnedAmount: number;
       hasDamages: boolean;
       damageAmount: number;
@@ -5292,6 +5301,19 @@ export const rentalApi = {
           })
           .eq('id', target.id);
         tUpdErr = coreRes.error;
+      }
+      if (tUpdErr) {
+        const depRes = await supabase
+          .from('tenants')
+          .update({
+            on_time_streak: 'Vacated',
+            deposit_status: finalDepositStatus,
+            deposit_returned_amount: returnedNum,
+            deposit_deduction_amount: damageNum,
+            deposit_damage_notes: cleanNotes,
+          })
+          .eq('id', target.id);
+        tUpdErr = depRes.error;
       }
       if (tUpdErr) {
         await supabase.from('tenants').update({ on_time_streak: 'Vacated' }).eq('id', target.id);

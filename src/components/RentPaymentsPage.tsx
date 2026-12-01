@@ -288,11 +288,61 @@ export const RentPaymentsPage: React.FC<RentPaymentsPageProps> = ({
     return { scopedPayments, scopedTenants };
   }, [activeProperty, payments, tenants]);
 
+  const tablePayments = useMemo(() => {
+    const derivedDeductionRows: (RentPaymentRecord & { isDerivedDepositDeduction?: boolean })[] = [];
+    for (const t of scopedData.scopedTenants) {
+      const dmgAmt = Math.max(0, Number(t.depositDeductionAmount || 0));
+      if (dmgAmt <= 0) continue;
+      const tRefUpper = String(t.tenantRef || '').trim().toUpperCase();
+      const alreadyHasExplicitRow = scopedData.scopedPayments.some((p) => {
+        const pRefUpper = String(p.tenantRef || '').trim().toUpperCase();
+        if (pRefUpper !== tRefUpper) return false;
+        const txType = classifyPaymentTransaction(p);
+        const noteLower = String(p.paymentNote || '').toLowerCase();
+        return (
+          txType === 'Other Income' &&
+          (noteLower.includes('deduct') || noteLower.includes('damage') || noteLower.includes('repair'))
+        );
+      });
+      if (alreadyHasExplicitRow) continue;
+      const settleYmd =
+        parseBillingDateToYmd(t.vacatedAt || t.depositSettledAt?.slice(0, 10)) ||
+        parseBillingDateToYmd(t.moveInDate || t.leaseStart) ||
+        new Date().toISOString().slice(0, 10);
+      derivedDeductionRows.push({
+        id: `deduction-fee-${t.id || t.tenantRef}`,
+        paymentId: `FEE-${t.tenantRef}`,
+        tenantName: t.name,
+        tenantRef: t.tenantRef,
+        avatarBg: t.avatarBg || '#EAF6BE',
+        unitNumber: t.unitNumber,
+        property: t.property,
+        unitType: t.unitType,
+        paymentNote: t.depositDamageNotes
+          ? `Deposit Deduction Fee (Repairs): ${t.depositDamageNotes}`
+          : 'Deposit Deduction Fee / Tenant Damage Repairs',
+        leaseTerm: t.leaseDuration || '12 Months',
+        dueDate: settleYmd,
+        paidDate: formatYmdShort(settleYmd),
+        invoiceDate: settleYmd,
+        billingPeriodStart: settleYmd,
+        billingPeriodEnd: settleYmd,
+        amount: dmgAmt,
+        amountPaid: dmgAmt,
+        balanceDue: 0,
+        status: 'Paid',
+        transactionType: 'Other Income',
+        isDerivedDepositDeduction: true,
+      });
+    }
+    return [...derivedDeductionRows, ...scopedData.scopedPayments];
+  }, [scopedData.scopedPayments, scopedData.scopedTenants]);
+
   // Search filtering
   const query = (search || globalSearch).trim().toLowerCase();
 
   const filteredPayments = useMemo(() => {
-    return scopedData.scopedPayments.filter((item) => {
+    return tablePayments.filter((item) => {
       const txType = classifyPaymentTransaction(item);
       const matchesStatus =
         statusFilter === 'All' || item.status === statusFilter;
@@ -329,7 +379,7 @@ export const RentPaymentsPage: React.FC<RentPaymentsPageProps> = ({
         amountMatch
       );
     });
-  }, [scopedData.scopedPayments, statusFilter, typeFilter, query]);
+  }, [tablePayments, statusFilter, typeFilter, query]);
 
   // Pagination
   const totalPages = Math.ceil(filteredPayments.length / itemsPerPage) || 1;
@@ -974,7 +1024,7 @@ export const RentPaymentsPage: React.FC<RentPaymentsPageProps> = ({
               Payment Records
             </h2>
             <span className="px-2 py-0.5 rounded-full bg-[#F5F7F6] text-[#7B8983] text-xs font-semibold tabular-nums border border-[#E7ECE9]">
-              {filteredPayments.length} of {scopedData.scopedPayments.length}
+              {filteredPayments.length} of {tablePayments.length}
             </span>
           </div>
 
@@ -1175,7 +1225,10 @@ export const RentPaymentsPage: React.FC<RentPaymentsPageProps> = ({
                           const rowType = classifyPaymentTransaction(row);
                           const isDeposit = rowType === 'Security Deposit';
                           const isOther = rowType === 'Other Income';
-                          const displayNote = formatTransactionDisplayNote(row);
+                          const isDerivedDeduction = Boolean((row as any).isDerivedDepositDeduction);
+                          const displayNote = isDerivedDeduction
+                            ? row.paymentNote
+                            : formatTransactionDisplayNote(row);
                           return (
                             <>
                               <span
@@ -1187,7 +1240,11 @@ export const RentPaymentsPage: React.FC<RentPaymentsPageProps> = ({
                                     : 'bg-[#EAF4EE] text-[#145338] border border-[#CDE5D8]'
                                 }`}
                               >
-                                {isDeposit ? 'Security Deposit (Liability)' : rowType}
+                                {isDeposit
+                                  ? 'Security Deposit (Liability)'
+                                  : isDerivedDeduction
+                                  ? 'Other Income • Deposit Deduction'
+                                  : rowType}
                               </span>
                               <span className="block line-clamp-1 font-medium text-[#172B25]">
                                 {displayNote}
@@ -1195,6 +1252,8 @@ export const RentPaymentsPage: React.FC<RentPaymentsPageProps> = ({
                               <span className="text-[10.5px] text-[#7B8983]">
                                 {isDeposit
                                   ? 'Deposit Liability Escrow'
+                                  : isDerivedDeduction
+                                  ? 'Damage Deduction Fee (Vacate)'
                                   : isOther
                                   ? 'Earned Other Income'
                                   : `Term: ${row.leaseTerm || '12 Months'}`}
@@ -1302,22 +1361,24 @@ export const RentPaymentsPage: React.FC<RentPaymentsPageProps> = ({
                             <Eye className="w-3.5 h-3.5" />
                           </button>
 
-                          {/* Delete Payment */}
-                          <button
-                            onClick={() => {
-                              if (
-                                window.confirm(
-                                  `Delete payment record ${row.paymentId} for ${row.tenantName} (${row.tenantRef})?`
-                                )
-                              ) {
-                                onDeletePayment(row.id);
-                              }
-                            }}
-                            className="w-8 h-8 rounded-xl bg-[#F5F7F6] hover:bg-[#FDE6E6] text-[#7B8983] hover:text-[#B91C1C] flex items-center justify-center cursor-pointer transition-colors"
-                            title="Delete Payment Record"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {/* Delete Payment (hidden for derived deposit deduction fee rows) */}
+                          {!(row as any).isDerivedDepositDeduction && (
+                            <button
+                              onClick={() => {
+                                if (
+                                  window.confirm(
+                                    `Delete payment record ${row.paymentId} for ${row.tenantName} (${row.tenantRef})?`
+                                  )
+                                ) {
+                                  onDeletePayment(row.id);
+                                }
+                              }}
+                              className="w-8 h-8 rounded-xl bg-[#F5F7F6] hover:bg-[#FDE6E6] text-[#7B8983] hover:text-[#B91C1C] flex items-center justify-center cursor-pointer transition-colors"
+                              title="Delete Payment Record"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
