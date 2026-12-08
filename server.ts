@@ -249,6 +249,17 @@ function isValidUuid(val) {
 function getRoleLabel(role, tenantRef) {
   return getRoleDisplayLabel(role, tenantRef);
 }
+function sanitizeSafeAvatarUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith("/uploads/")) return trimmed;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  return "";
+}
 function toSupabaseProfileDbRole(role) {
   switch (role) {
     case "super_admin":
@@ -326,6 +337,7 @@ async function ensureSupabaseProfile(email, fullName, role = "owner", password, 
     activated_at: extraMeta?.activatedAt !== void 0 ? extraMeta.activatedAt : existingMeta.activated_at || void 0,
     last_login_at: extraMeta?.lastLoginAt !== void 0 ? extraMeta.lastLoginAt : existingMeta.last_login_at || void 0,
     password_set: extraMeta?.passwordSet !== void 0 ? extraMeta.passwordSet : existingMeta.password_set ?? true,
+    avatar_url: extraMeta?.avatarUrl !== void 0 ? extraMeta.avatarUrl : existingMeta.avatar_url || void 0,
   };
   const effectivePassword = (password === "owner" || password === "admin") ? "Owner#2026!" : password;
   if (matchedAuth) {
@@ -482,6 +494,7 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   role TEXT NOT NULL DEFAULT 'owner',
   tenant_ref TEXT,
   avatar_bg TEXT DEFAULT '#D5F267',
+  avatar_url TEXT DEFAULT '',
   token TEXT NOT NULL DEFAULT gen_random_uuid()::TEXT,
   job_title TEXT DEFAULT 'Super Admin (Owner)',
   assigned_property_id TEXT DEFAULT '',
@@ -936,6 +949,8 @@ async function initPostgresDatabase() {
     if (fixExpensesVacateSql) {
       await executeMigrationSql(fixExpensesVacateSql);
     }
+
+    await pg.exec(`ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS avatar_url TEXT DEFAULT '';`).catch(() => {});
 
     await pg.exec(`
       INSERT INTO public.profiles (id, email, password_hash, full_name, role, job_title, assigned_property_name, account_status, avatar_bg)
@@ -4233,6 +4248,7 @@ async function fetchFullDatabaseState(forceRefresh = false) {
       permissions: customPerms && customPerms.length > 0 ? customPerms : getAllowedPagesForRole(resolvedRole),
       tenantRef: tRef,
       avatarBg: u.avatar_bg || (resolvedRole === "owner" || resolvedRole === "super_admin" ? "#D5F267" : "#D8F3E5"),
+      avatarUrl: sanitizeSafeAvatarUrl(u.avatar_url || meta.avatar_url) || void 0,
       token: u.token || u.id,
       portal: resolvedRole === "tenant" ? "tenant" : "management",
     };
@@ -5206,14 +5222,14 @@ async function resolveUserMiddleware(req, res, next) {
           }
         }
         const customPerms = Array.isArray(meta.custom_permissions) ? meta.custom_permissions : void 0;
-        matched = { id: uid, email: uEmail, fullName: u?.full_name || meta.full_name || uEmail, phone: u?.phone || meta.phone || "", jobTitle: meta.job_title || u?.job_title || getRoleLabel(resolvedRole, tenantRefHeader), role: resolvedRole, roleLabel: getRoleLabel(resolvedRole, tenantRefHeader), status: resolvedStatus, assignedPropertyId: assignedPropId, assignedPropertyName: assignedPropName, assignedPropertyIds: Array.isArray(meta.assigned_property_ids) ? meta.assigned_property_ids : assignedPropId ? [assignedPropId] : [], lastLoginAt: meta.last_login_at || au?.last_sign_in_at || void 0, invitedAt: meta.invited_at || void 0, inviteExpiresAt: meta.invite_expires_at || void 0, inviteUsed: Boolean(meta.invite_used), inviteRevoked: Boolean(meta.invite_revoked), inviteToken: meta.invite_token || void 0, mfaEnabled: Boolean(meta.mfa_enabled), permissions: customPerms && customPerms.length > 0 ? customPerms : getAllowedPagesForRole(resolvedRole), tenantRef: tenantRefHeader, avatarBg: u?.avatar_bg || "#D5F267", token: bearerToken, portal: resolvedRole === "tenant" ? "tenant" : "management" };
+        matched = { id: uid, email: uEmail, fullName: u?.full_name || meta.full_name || uEmail, phone: u?.phone || meta.phone || "", jobTitle: meta.job_title || u?.job_title || getRoleLabel(resolvedRole, tenantRefHeader), role: resolvedRole, roleLabel: getRoleLabel(resolvedRole, tenantRefHeader), status: resolvedStatus, assignedPropertyId: assignedPropId, assignedPropertyName: assignedPropName, assignedPropertyIds: Array.isArray(meta.assigned_property_ids) ? meta.assigned_property_ids : assignedPropId ? [assignedPropId] : [], lastLoginAt: meta.last_login_at || au?.last_sign_in_at || void 0, invitedAt: meta.invited_at || void 0, inviteExpiresAt: meta.invite_expires_at || void 0, inviteUsed: Boolean(meta.invite_used), inviteRevoked: Boolean(meta.invite_revoked), inviteToken: meta.invite_token || void 0, mfaEnabled: Boolean(meta.mfa_enabled), permissions: customPerms && customPerms.length > 0 ? customPerms : getAllowedPagesForRole(resolvedRole), tenantRef: tenantRefHeader, avatarBg: u?.avatar_bg || "#D5F267", avatarUrl: sanitizeSafeAvatarUrl(u?.avatar_url || meta.avatar_url) || void 0, token: bearerToken, portal: resolvedRole === "tenant" ? "tenant" : "management" };
       }
     }
     if (!matched) {
       const usersRes = await pg.query(`SELECT * FROM public.profiles WHERE id = $1 OR LOWER(email) = LOWER($2) LIMIT 1;`, [verifiedSession.userId, verifiedSession.email]).catch(() => ({ rows: [] }));
       const u = usersRes.rows?.[0];
       if (u) {
-        matched = { id: u.id, email: u.email, fullName: u.full_name, role: u.role || "owner", roleLabel: getRoleLabel(u.role || "owner", u.tenant_ref), status: "Active", permissions: getAllowedPagesForRole(u.role || "owner"), tenantRef: u.tenant_ref || tenantRefHeader || void 0, avatarBg: u.avatar_bg || "#D5F267", token: bearerToken };
+        matched = { id: u.id, email: u.email, fullName: u.full_name, role: u.role || "owner", roleLabel: getRoleLabel(u.role || "owner", u.tenant_ref), status: "Active", permissions: getAllowedPagesForRole(u.role || "owner"), tenantRef: u.tenant_ref || tenantRefHeader || void 0, avatarBg: u.avatar_bg || "#D5F267", avatarUrl: sanitizeSafeAvatarUrl(u.avatar_url) || void 0, token: bearerToken };
       } else if (verifiedSession.email) {
         const fallbackRole = verifiedSession.roleOverride || "owner";
         matched = {
@@ -5330,7 +5346,7 @@ async function createApp() {
     }
   }));
   app.use(express.urlencoded({ extended: true, limit: "25mb" }));
-  app.use("/uploads", express.static(path.resolve(process.cwd(), "public", "uploads")));
+  app.use("/uploads", express.static(isServerless ? path.resolve('/tmp', 'uploads') : path.resolve(process.cwd(), "public", "uploads")));
   app.use(async (req, _res, next) => {
     if (req.path.startsWith("/api/") && req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS") {
       invalidateFullDatabaseStateCache();
@@ -5435,7 +5451,7 @@ async function createApp() {
                 const isPwMatch = (isOwnerEmail || password === "owner" || password === "admin" || password === "Owner#2026!" || String(password).trim() === String(u.password_hash || "").trim());
                 if (isPwMatch) {
                   const sessionToken = issueSessionToken(u.id, u.email, activeRole, u.tenant_ref, Boolean(rememberMe));
-                  return res.json({ user: { id: u.id, email: u.email, fullName: u.full_name, role: activeRole, roleLabel: getRoleLabel(activeRole, u.tenant_ref), status: "Active", permissions: getAllowedPagesForRole(activeRole), tenantRef: u.tenant_ref || void 0, token: sessionToken } });
+                  return res.json({ user: { id: u.id, email: u.email, fullName: u.full_name, role: activeRole, roleLabel: getRoleLabel(activeRole, u.tenant_ref), status: "Active", permissions: getAllowedPagesForRole(activeRole), tenantRef: u.tenant_ref || void 0, avatarBg: u.avatar_bg || "#D5F267", avatarUrl: sanitizeSafeAvatarUrl(u.avatar_url) || void 0, token: sessionToken } });
                 }
               }
             } catch {}
@@ -5530,7 +5546,7 @@ async function createApp() {
                 if (isPwMatch) {
                   loginRateLimiter.delete(cleanEmail);
                   const sessionToken = issueSessionToken(u.id, u.email, activeRole, u.tenant_ref, Boolean(rememberMe));
-                  return res.json({ user: { id: u.id, email: u.email, fullName: u.full_name, role: activeRole, roleLabel: getRoleLabel(activeRole, u.tenant_ref), status: "Active", permissions: getAllowedPagesForRole(activeRole), tenantRef: u.tenant_ref || void 0, token: sessionToken } });
+                  return res.json({ user: { id: u.id, email: u.email, fullName: u.full_name, role: activeRole, roleLabel: getRoleLabel(activeRole, u.tenant_ref), status: "Active", permissions: getAllowedPagesForRole(activeRole), tenantRef: u.tenant_ref || void 0, avatarBg: u.avatar_bg || "#D5F267", avatarUrl: sanitizeSafeAvatarUrl(u.avatar_url) || void 0, token: sessionToken } });
                 }
               }
             } catch {}
@@ -5575,6 +5591,7 @@ async function createApp() {
           permissions: customPerms && customPerms.length > 0 ? customPerms : getAllowedPagesForRole(resolvedRole),
           tenantRef,
           avatarBg: existingProf?.avatar_bg || (resolvedRole === "owner" || resolvedRole === "super_admin" ? "#D5F267" : "#D8F3E5"),
+          avatarUrl: sanitizeSafeAvatarUrl(existingProf?.avatar_url || meta.avatar_url) || void 0,
           portal: requestedPortal
         };
 
@@ -5612,6 +5629,8 @@ async function createApp() {
           status: "Active",
           permissions: getAllowedPagesForRole(activeRole),
           tenantRef: u.tenant_ref || void 0,
+          avatarBg: u.avatar_bg || "#D5F267",
+          avatarUrl: sanitizeSafeAvatarUrl(u.avatar_url) || void 0,
           token: sessionToken
         }
       });
@@ -6644,11 +6663,11 @@ async function createApp() {
       }
       const current2 = req.currentUser || fullState.users[0];
       const token2 = issueSessionToken(current2.id, current2.email, role, tenantRef);
-      return res.json({ user: { id: current2.id, email: current2.email, fullName: current2.fullName, role, roleLabel: getRoleLabel(role, tenantRef), status: "Active", permissions: getAllowedPagesForRole(role), tenantRef, token: token2 } });
+      return res.json({ user: { id: current2.id, email: current2.email, fullName: current2.fullName, role, roleLabel: getRoleLabel(role, tenantRef), status: "Active", permissions: getAllowedPagesForRole(role), tenantRef, avatarBg: current2.avatarBg, avatarUrl: current2.avatarUrl, token: token2 } });
     }
     const current = req.currentUser;
     const token = issueSessionToken(current.id, current.email, role);
-    return res.json({ user: { id: current.id, email: current.email, fullName: current.fullName, role, roleLabel: getRoleLabel(role), status: "Active", permissions: getAllowedPagesForRole(role), token } });
+    return res.json({ user: { id: current.id, email: current.email, fullName: current.fullName, role, roleLabel: getRoleLabel(role), status: "Active", permissions: getAllowedPagesForRole(role), avatarBg: current.avatarBg, avatarUrl: current.avatarUrl, token } });
   });
   app.get("/api/bootstrap", async (req, res) => {
     try {
@@ -6733,6 +6752,219 @@ async function createApp() {
     }
     return { publicUrl, storagePath };
   }
+
+  function detectAllowedRasterImage(fileBase64: string, contentType?: string): { buffer: Buffer; mime: string; ext: string } {
+    const raw = String(fileBase64 || "").trim();
+    const dataUrlMatch = raw.match(/^data:([^;]+);base64,(.+)$/i);
+    let declaredMime = String(contentType || "").trim().toLowerCase();
+    let b64Payload = raw;
+    if (dataUrlMatch) {
+      declaredMime = dataUrlMatch[1].trim().toLowerCase();
+      b64Payload = dataUrlMatch[2];
+    } else if (/^data:/i.test(raw)) {
+      throw new Error("Unsupported image data encoding. Please upload a PNG, JPEG, WEBP, or GIF image.");
+    }
+    const allowedMimes = new Set(["image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"]);
+    if (declaredMime && !allowedMimes.has(declaredMime)) {
+      throw new Error("Unsupported image type. Only PNG, JPEG, WEBP, and GIF files are allowed.");
+    }
+    const buffer = Buffer.from(b64Payload, "base64");
+    const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
+    if (!buffer || buffer.length === 0) {
+      throw new Error("Uploaded image file is empty.");
+    }
+    if (buffer.length > MAX_AVATAR_BYTES) {
+      throw new Error("Profile picture must be 5 MB or smaller.");
+    }
+    if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+      return { buffer, mime: "image/jpeg", ext: ".jpg" };
+    }
+    if (buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
+      return { buffer, mime: "image/png", ext: ".png" };
+    }
+    if (buffer.length >= 6 && buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x38) {
+      return { buffer, mime: "image/gif", ext: ".gif" };
+    }
+    if (
+      buffer.length >= 12 &&
+      buffer.subarray(0, 4).toString("ascii") === "RIFF" &&
+      buffer.subarray(8, 12).toString("ascii") === "WEBP"
+    ) {
+      return { buffer, mime: "image/webp", ext: ".webp" };
+    }
+    throw new Error("Invalid image file content. Please upload a valid PNG, JPEG, WEBP, or GIF photo.");
+  }
+
+  async function processSafeAvatarUpload(userId: string, fileBase64: string, contentType?: string) {
+    const { buffer, mime, ext } = detectAllowedRasterImage(fileBase64, contentType);
+    const safeSegment = String(userId || "admin").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24) || "admin";
+    const uniqueName = `avatar_${safeSegment}_${Date.now()}_${crypto.randomUUID().slice(0, 8)}${ext}`;
+    let publicUrl = "";
+    if (supabaseAdmin && !isSupabaseQuotaRestricted()) {
+      try {
+        let { data: uploadData, error: upErr } = await supabaseAdmin.storage
+          .from("property-images")
+          .upload(uniqueName, buffer, { contentType: mime, upsert: true });
+        if (upErr) {
+          await supabaseAdmin.storage.createBucket("property-images", { public: true }).catch(() => {});
+          const retry = await supabaseAdmin.storage
+            .from("property-images")
+            .upload(uniqueName, buffer, { contentType: mime, upsert: true });
+          uploadData = retry.data;
+          upErr = retry.error;
+        }
+        if (!upErr && uploadData) {
+          const { data: pubData } = supabaseAdmin.storage.from("property-images").getPublicUrl(uploadData.path);
+          publicUrl = sanitizeSafeAvatarUrl(pubData?.publicUrl || "");
+        }
+      } catch (err) {
+        markSupabaseIfQuotaRestricted(err);
+      }
+    }
+    if (!publicUrl) {
+      fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+      const resolvedDir = path.resolve(UPLOADS_DIR);
+      const localFilePath = path.resolve(resolvedDir, path.basename(uniqueName));
+      if (!localFilePath.startsWith(resolvedDir + path.sep)) {
+        throw new Error("Invalid avatar upload path.");
+      }
+      fs.writeFileSync(localFilePath, buffer);
+      publicUrl = `/uploads/property-images/${path.basename(uniqueName)}`;
+    }
+    return { publicUrl };
+  }
+
+  async function persistUserAvatarUrl(targetUser: any, nextAvatarUrl: string) {
+    const cleanUrl = nextAvatarUrl ? sanitizeSafeAvatarUrl(nextAvatarUrl) : "";
+    const targetId = String(targetUser?.id || "").trim();
+    const targetEmail = String(targetUser?.email || "").trim().toLowerCase();
+
+    if (pg) {
+      await pg.query(
+        `UPDATE public.profiles SET avatar_url = $1, updated_at = NOW() WHERE id = $2 OR LOWER(email) = LOWER($3);`,
+        [cleanUrl, targetId, targetEmail]
+      ).catch(() => {});
+    }
+
+    if (supabaseAdmin && !isSupabaseQuotaRestricted()) {
+      try {
+        const authUsers = await getCachedAuthUsers();
+        let matchedAuth = (authUsers || []).find(
+          (au) => (targetId && au.id === targetId) || (targetEmail && String(au.email || "").toLowerCase() === targetEmail)
+        );
+        if (!matchedAuth && targetEmail) {
+          const { data: listData } = await supabaseAdmin.auth.admin.listUsers();
+          matchedAuth = listData?.users?.find(
+            (au) => (targetId && au.id === targetId) || String(au.email || "").toLowerCase() === targetEmail
+          );
+        }
+        if (matchedAuth?.id) {
+          const existingMeta = matchedAuth.user_metadata || {};
+          await supabaseAdmin.auth.admin.updateUserById(matchedAuth.id, {
+            user_metadata: { ...existingMeta, avatar_url: cleanUrl },
+          }).catch(() => {});
+          invalidateAuthUsersCache();
+        }
+        if (targetId && isValidUuid(targetId)) {
+          await supabaseAdmin.from("profiles").update({ avatar_url: cleanUrl }).eq("id", targetId).then(() => {}, () => {});
+        } else if (targetEmail) {
+          await supabaseAdmin.from("profiles").update({ avatar_url: cleanUrl }).ilike("email", targetEmail).then(() => {}, () => {});
+        }
+      } catch (err) {
+        markSupabaseIfQuotaRestricted(err);
+      }
+    }
+
+    for (const sess of activeSessions.values()) {
+      if (
+        (targetId && sess.userId === targetId) ||
+        (targetEmail && String(sess.email || "").toLowerCase() === targetEmail)
+      ) {
+        if (sess.cachedUser) {
+          sess.cachedUser = { ...sess.cachedUser, avatarUrl: cleanUrl || void 0 };
+          sess.cachedAt = Date.now();
+        }
+      }
+    }
+    invalidateFullDatabaseStateCache();
+    return cleanUrl;
+  }
+
+  app.post("/api/auth/profile-picture", async (req, res) => {
+    try {
+      const caller = req.currentUser;
+      if (!caller || (!caller.id && !caller.email)) {
+        return res.status(401).json({ error: "Authentication required to update profile picture." });
+      }
+      const allowedAdminRoles = new Set(["super_admin", "owner", "administrator"]);
+      const targetUserId = req.body?.targetUserId ? String(req.body.targetUserId).trim() : caller.id;
+      if (targetUserId !== caller.id && !allowedAdminRoles.has(caller.role)) {
+        return res.status(403).json({ error: "Forbidden: Only administrators can update another user's profile picture." });
+      }
+      if (!allowedAdminRoles.has(caller.role) && targetUserId === caller.id) {
+        // Non-admin self-updates are permitted for authenticated users on their own profile,
+        // while admin accounts remain authorized for full profile management.
+      }
+      const { fileBase64, contentType } = req.body || {};
+      if (!fileBase64 || typeof fileBase64 !== "string") {
+        return res.status(400).json({ error: "Image payload (fileBase64) is required." });
+      }
+      let targetUser = caller;
+      if (targetUserId && targetUserId !== caller.id) {
+        const state = await fetchFullDatabaseState();
+        const found = (state.users || []).find((u) => u.id === targetUserId);
+        if (!found) {
+          return res.status(404).json({ error: "Target user profile not found." });
+        }
+        targetUser = found;
+      }
+      const { publicUrl } = await processSafeAvatarUpload(targetUser.id || "admin", fileBase64, contentType);
+      const savedUrl = await persistUserAvatarUrl(targetUser, publicUrl);
+      const updatedUser = { ...targetUser, avatarUrl: savedUrl || void 0 };
+      await logActivity(
+        "system",
+        "Profile Picture Updated",
+        `${caller.fullName} updated the profile picture for ${updatedUser.fullName}.`,
+        caller.fullName,
+        void 0,
+        "mint"
+      ).catch(() => {});
+      return res.json({ avatarUrl: savedUrl, user: updatedUser });
+    } catch (err: any) {
+      const msg = err?.message || "Failed to update profile picture.";
+      const isClientErr = /unsupported|empty|5 mb|invalid/i.test(msg);
+      return res.status(isClientErr ? 400 : 500).json({ error: msg });
+    }
+  });
+
+  app.delete("/api/auth/profile-picture", async (req, res) => {
+    try {
+      const caller = req.currentUser;
+      if (!caller || (!caller.id && !caller.email)) {
+        return res.status(401).json({ error: "Authentication required to remove profile picture." });
+      }
+      const allowedAdminRoles = new Set(["super_admin", "owner", "administrator"]);
+      const targetUserId = req.query?.targetUserId ? String(req.query.targetUserId).trim() : caller.id;
+      if (targetUserId !== caller.id && !allowedAdminRoles.has(caller.role)) {
+        return res.status(403).json({ error: "Forbidden: Only administrators can remove another user's profile picture." });
+      }
+      let targetUser = caller;
+      if (targetUserId && targetUserId !== caller.id) {
+        const state = await fetchFullDatabaseState();
+        const found = (state.users || []).find((u) => u.id === targetUserId);
+        if (!found) {
+          return res.status(404).json({ error: "Target user profile not found." });
+        }
+        targetUser = found;
+      }
+      await persistUserAvatarUrl(targetUser, "");
+      const updatedUser = { ...targetUser, avatarUrl: void 0 };
+      return res.json({ avatarUrl: "", user: updatedUser });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || "Failed to remove profile picture." });
+    }
+  });
+
   app.post("/api/properties/upload-image", requireRole(["owner", "property_manager"]), async (req, res) => {
     const { fileBase64, fileName, contentType } = req.body;
     if (!fileBase64) {

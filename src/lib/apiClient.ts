@@ -815,6 +815,7 @@ async function resolveSupabaseUserSession(
       (resolvedRole === 'owner' || resolvedRole === 'super_admin'
         ? '#D5F267'
         : '#D8F3E5'),
+    avatarUrl: profRow?.avatar_url || meta.avatar_url || undefined,
     token: accessToken,
     portal:
       options?.portal || (resolvedRole === 'tenant' ? 'tenant' : 'management'),
@@ -1082,6 +1083,15 @@ async function fetchBootstrapFromSupabase(): Promise<BootstrapPayload> {
         (resolvedRole === 'owner' || resolvedRole === 'super_admin'
           ? '#D5F267'
           : '#D8F3E5'),
+      avatarUrl:
+        u.avatar_url ||
+        (activeSession?.user &&
+        (u.id === activeSession.user.id ||
+          String(u.email || '').toLowerCase() ===
+            String(activeSession.user.email || '').toLowerCase())
+          ? activeSession.user.user_metadata?.avatar_url
+          : undefined) ||
+        undefined,
       token: isRealSessionToken(u.token)
         ? u.token
         : accessToken || currentToken || u.id,
@@ -2919,6 +2929,7 @@ export const rentalApi = {
             permissions: getAllowedPagesForRole(targetRole),
             tenantRef: targetProf.tenant_ref || undefined,
             avatarBg: targetProf.avatar_bg || '#D5F267',
+            avatarUrl: targetProf.avatar_url || undefined,
             token: accessToken,
           };
           return { user };
@@ -2956,6 +2967,139 @@ export const rentalApi = {
       method: 'POST',
       body: JSON.stringify({ role, userId }),
     });
+  },
+
+  uploadProfilePicture: async (data: {
+    fileBase64: string;
+    fileName: string;
+    contentType?: string;
+    targetUserId?: string;
+  }): Promise<{ avatarUrl: string; user?: UserSession }> => {
+    try {
+      return await apiRequest<{ avatarUrl: string; user?: UserSession }>(
+        '/api/auth/profile-picture',
+        {
+          method: 'POST',
+          body: JSON.stringify(data),
+        }
+      );
+    } catch (backendErr: any) {
+      const status = backendErr?.statusCode;
+      if (
+        !isSupabaseConfigured ||
+        !supabase ||
+        (typeof status === 'number' && status >= 400 && status < 500 && status !== 404)
+      ) {
+        throw backendErr;
+      }
+
+      const { data: sessionRes } = await supabase.auth.getSession();
+      const authUser = sessionRes?.session?.user;
+      if (!authUser) throw backendErr;
+
+      const mime = String(data.contentType || 'image/jpeg').toLowerCase();
+      const extMap: Record<string, string> = {
+        'image/jpeg': '.jpg',
+        'image/jpg': '.jpg',
+        'image/png': '.png',
+        'image/webp': '.webp',
+        'image/gif': '.gif',
+      };
+      const ext = extMap[mime];
+      if (!ext) {
+        throw new Error('Only PNG, JPEG, WEBP, and GIF images are allowed.');
+      }
+
+      const base64Clean = data.fileBase64.replace(/^data:image\/\w+;base64,/, '');
+      const binaryStr = window.atob(base64Clean);
+      const bytes = new Uint8Array(binaryStr.length);
+      for (let i = 0; i < binaryStr.length; i++) {
+        bytes[i] = binaryStr.charCodeAt(i);
+      }
+      if (bytes.length === 0 || bytes.length > 5 * 1024 * 1024) {
+        throw new Error('Profile picture must be between 1 byte and 5 MB.');
+      }
+
+      const blob = new Blob([bytes], { type: mime });
+      const filePath = `avatar_${authUser.id}_${Date.now()}${ext}`;
+      let publicUrl = '';
+      const { data: uploadData, error: upErr } = await supabase.storage
+        .from('property-images')
+        .upload(filePath, blob, { contentType: mime, upsert: true });
+
+      if (!upErr && uploadData) {
+        const { data: pub } = supabase.storage
+          .from('property-images')
+          .getPublicUrl(uploadData.path);
+        publicUrl = pub?.publicUrl || '';
+      }
+      if (!publicUrl) {
+        throw new Error(upErr?.message || 'Failed to upload profile image to storage.');
+      }
+
+      await supabase.auth
+        .updateUser({
+          data: { ...(authUser.user_metadata || {}), avatar_url: publicUrl },
+        })
+        .catch(() => {});
+
+      await supabase
+        .from('profiles')
+        .update({ avatar_url: publicUrl })
+        .eq('id', authUser.id)
+        .then(
+          () => {},
+          () => {}
+        );
+
+      return { avatarUrl: publicUrl };
+    }
+  },
+
+  removeProfilePicture: async (
+    targetUserId?: string
+  ): Promise<{ avatarUrl: string; user?: UserSession }> => {
+    const query = targetUserId
+      ? `?targetUserId=${encodeURIComponent(targetUserId)}`
+      : '';
+    try {
+      return await apiRequest<{ avatarUrl: string; user?: UserSession }>(
+        `/api/auth/profile-picture${query}`,
+        {
+          method: 'DELETE',
+        }
+      );
+    } catch (backendErr: any) {
+      const status = backendErr?.statusCode;
+      if (
+        !isSupabaseConfigured ||
+        !supabase ||
+        (typeof status === 'number' && status >= 400 && status < 500 && status !== 404)
+      ) {
+        throw backendErr;
+      }
+
+      const { data: sessionRes } = await supabase.auth.getSession();
+      const authUser = sessionRes?.session?.user;
+      if (!authUser) throw backendErr;
+
+      await supabase.auth
+        .updateUser({
+          data: { ...(authUser.user_metadata || {}), avatar_url: '' },
+        })
+        .catch(() => {});
+
+      await supabase
+        .from('profiles')
+        .update({ avatar_url: '' })
+        .eq('id', authUser.id)
+        .then(
+          () => {},
+          () => {}
+        );
+
+      return { avatarUrl: '' };
+    }
   },
 
   // Staff Accounts & Access Management CRUD

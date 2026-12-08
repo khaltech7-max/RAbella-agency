@@ -63,6 +63,7 @@ export interface UserSession {
   permissions?: string[];
   tenantRef?: string;
   avatarBg?: string;
+  avatarUrl?: string;
   portal?: 'management' | 'tenant';
   token: string;
 }

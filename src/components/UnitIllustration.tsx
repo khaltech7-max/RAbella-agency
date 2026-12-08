@@ -162,14 +162,37 @@ export const UnitIllustration: React.FC<UnitIllustrationProps> = ({
 interface AvatarIllustrationProps {
   name: string;
   bg?: string;
+  src?: string;
+  alt?: string;
   className?: string;
+}
+
+function isSafeAvatarSrc(rawSrc?: string): boolean {
+  if (!rawSrc || typeof rawSrc !== 'string') return false;
+  const trimmed = rawSrc.trim();
+  if (!trimmed) return false;
+  if (/^https?:\/\//i.test(trimmed)) return true;
+  if (trimmed.startsWith('/uploads/')) return true;
+  if (trimmed.startsWith('blob:')) return true;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return true;
+  }
+  return false;
 }
 
 export const AvatarBadge: React.FC<AvatarIllustrationProps> = ({
   name,
   bg = '#D9F2E4',
+  src,
+  alt,
   className = 'w-9 h-9',
 }) => {
+  const [imgError, setImgError] = React.useState(false);
+
+  React.useEffect(() => {
+    setImgError(false);
+  }, [src]);
+
   const initials = name
     .split(' ')
     .map((n) => n[0])
@@ -186,6 +209,7 @@ export const AvatarBadge: React.FC<AvatarIllustrationProps> = ({
   const skin = skinTones[seed % skinTones.length];
   const hair = hairTones[(seed + 2) % hairTones.length];
   const shirt = shirtTones[(seed + 1) % shirtTones.length];
+  const canRenderImage = Boolean(src && isSafeAvatarSrc(src) && !imgError);
 
   return (
     <div
@@ -193,25 +217,34 @@ export const AvatarBadge: React.FC<AvatarIllustrationProps> = ({
       style={{ backgroundColor: bg }}
       title={name}
     >
-      <svg viewBox="0 0 64 64" className="w-full h-full">
-        <rect width="64" height="64" fill={bg} />
-        {/* Shoulders / Collar */}
-        <path d="M10 64 C10 46, 54 46, 54 64 Z" fill={shirt} />
-        <path d="M24 48 L32 56 L40 48 Z" fill="#FFFFFF" opacity="0.85" />
-        {/* Neck */}
-        <rect x="27" y="36" width="10" height="12" rx="4" fill={skin} />
-        {/* Head */}
-        <circle cx="32" cy="27" r="13" fill={skin} />
-        {/* Hair */}
-        <path
-          d="M19 26 C19 14, 45 14, 45 26 C45 20, 39 16, 32 16 C25 16, 19 20, 19 26 Z"
-          fill={hair}
+      {canRenderImage ? (
+        <img
+          src={src}
+          alt={alt || name}
+          onError={() => setImgError(true)}
+          className="w-full h-full object-cover"
         />
-        {/* Subtle facial features */}
-        <circle cx="27.5" cy="27" r="1.3" fill="#1F2924" />
-        <circle cx="36.5" cy="27" r="1.3" fill="#1F2924" />
-        <path d="M29 32 Q32 34.5 35 32" stroke="#1F2924" strokeWidth="1.3" fill="none" strokeLinecap="round" />
-      </svg>
+      ) : (
+        <svg viewBox="0 0 64 64" className="w-full h-full">
+          <rect width="64" height="64" fill={bg} />
+          {/* Shoulders / Collar */}
+          <path d="M10 64 C10 46, 54 46, 54 64 Z" fill={shirt} />
+          <path d="M24 48 L32 56 L40 48 Z" fill="#FFFFFF" opacity="0.85" />
+          {/* Neck */}
+          <rect x="27" y="36" width="10" height="12" rx="4" fill={skin} />
+          {/* Head */}
+          <circle cx="32" cy="27" r="13" fill={skin} />
+          {/* Hair */}
+          <path
+            d="M19 26 C19 14, 45 14, 45 26 C45 20, 39 16, 32 16 C25 16, 19 20, 19 26 Z"
+            fill={hair}
+          />
+          {/* Subtle facial features */}
+          <circle cx="27.5" cy="27" r="1.3" fill="#1F2924" />
+          <circle cx="36.5" cy="27" r="1.3" fill="#1F2924" />
+          <path d="M29 32 Q32 34.5 35 32" stroke="#1F2924" strokeWidth="1.3" fill="none" strokeLinecap="round" />
+        </svg>
+      )}
       <span className="sr-only">{initials}</span>
     </div>
   );

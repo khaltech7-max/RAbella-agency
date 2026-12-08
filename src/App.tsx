@@ -734,6 +734,60 @@ export default function App() {
     window.history.replaceState(null, '', '/login');
   };
 
+  const handleUpdateProfilePicture = async (file: File) => {
+    const fileBase64 = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Failed to read selected image file.'));
+      reader.readAsDataURL(file);
+    });
+    const res = await rentalApi.uploadProfilePicture({
+      fileBase64,
+      fileName: file.name,
+      contentType: file.type,
+    });
+    const nextAvatarUrl = res.avatarUrl || res.user?.avatarUrl;
+    if (currentUser) {
+      const updatedUser: UserSession = {
+        ...currentUser,
+        ...(res.user || {}),
+        avatarUrl: nextAvatarUrl || undefined,
+      };
+      setCurrentUser(updatedUser);
+      setAuthContext(updatedUser);
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.id === updatedUser.id ||
+          u.email.toLowerCase() === updatedUser.email.toLowerCase()
+            ? { ...u, avatarUrl: updatedUser.avatarUrl }
+            : u
+        )
+      );
+    }
+    scheduleBackgroundSync();
+  };
+
+  const handleRemoveProfilePicture = async () => {
+    await rentalApi.removeProfilePicture();
+    if (currentUser) {
+      const updatedUser: UserSession = {
+        ...currentUser,
+        avatarUrl: undefined,
+      };
+      setCurrentUser(updatedUser);
+      setAuthContext(updatedUser);
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.id === updatedUser.id ||
+          u.email.toLowerCase() === updatedUser.email.toLowerCase()
+            ? { ...u, avatarUrl: undefined }
+            : u
+        )
+      );
+    }
+    scheduleBackgroundSync();
+  };
+
   // Navigate to a specific tenant's profile by their Unique Reference (e.g., A-001)
   const handleOpenTenantByRef = async (ref: string) => {
     const exists = tenants.find((t) => t.tenantRef === ref);
@@ -871,6 +925,8 @@ export default function App() {
         applyAppearanceToDocument(nextPrefs, systemSettings);
         void rentalApi.updateUserPreferences(nextPrefs).catch(() => {});
       }}
+      onUpdateProfilePicture={handleUpdateProfilePicture}
+      onRemoveProfilePicture={handleRemoveProfilePicture}
     >
       {loading || !analytics ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 animate-pulse">

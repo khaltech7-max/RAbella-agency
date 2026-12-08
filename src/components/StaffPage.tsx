@@ -944,6 +944,7 @@ export const StaffPage: React.FC<StaffPageProps> = ({
                                   ? '#D5F267'
                                   : '#D8F3E5'
                               }
+                              src={staff.avatarUrl}
                               className="w-9 h-9 shrink-0"
                             />
                             <div>

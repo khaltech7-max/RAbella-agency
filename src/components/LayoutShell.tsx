@@ -27,6 +27,9 @@ import {
   Sun,
   Moon,
   Monitor,
+  Camera,
+  Trash2,
+  Loader2,
 } from 'lucide-react';
 import {
   NavPageId,
@@ -76,6 +79,8 @@ interface LayoutShellProps {
   sidebarMode?: 'expanded' | 'collapsed';
   themeMode?: 'light' | 'dark' | 'system';
   onChangeThemeMode?: (mode: 'light' | 'dark' | 'system') => void;
+  onUpdateProfilePicture?: (file: File) => Promise<void>;
+  onRemoveProfilePicture?: () => Promise<void>;
   children: React.ReactNode;
 }
 
@@ -131,6 +136,8 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
   sidebarMode,
   themeMode = 'light',
   onChangeThemeMode,
+  onUpdateProfilePicture,
+  onRemoveProfilePicture,
   children,
 }) => {
   const [sidebarExpanded, setSidebarExpanded] = useState<boolean>(
@@ -147,6 +154,12 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [avatarUploading, setAvatarUploading] = useState(false);
+  const [avatarFeedback, setAvatarFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const avatarFileInputRef = React.useRef<HTMLInputElement>(null);
   const [hoveredTooltip, setHoveredTooltip] = useState<{
     key: string;
     label: string;
@@ -155,6 +168,75 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
   } | null>(null);
 
   const allowedPages = getAllowedPagesForRole(currentUser.role);
+  const isAdminProfile =
+    currentUser.role === 'owner' ||
+    currentUser.role === 'super_admin' ||
+    currentUser.role === 'administrator';
+
+  const handleAvatarFileSelected = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onUpdateProfilePicture) return;
+    setAvatarFeedback(null);
+    const allowedTypes = new Set([
+      'image/jpeg',
+      'image/jpg',
+      'image/png',
+      'image/webp',
+      'image/gif',
+    ]);
+    if (!allowedTypes.has(file.type.toLowerCase())) {
+      setAvatarFeedback({
+        type: 'error',
+        text: 'Please choose a PNG, JPG, WEBP, or GIF image.',
+      });
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setAvatarFeedback({
+        type: 'error',
+        text: 'Image file size must be 5 MB or smaller.',
+      });
+      return;
+    }
+    setAvatarUploading(true);
+    try {
+      await onUpdateProfilePicture(file);
+      setAvatarFeedback({
+        type: 'success',
+        text: 'Profile picture updated.',
+      });
+    } catch (err: any) {
+      setAvatarFeedback({
+        type: 'error',
+        text: err?.message || 'Failed to upload profile picture.',
+      });
+    } finally {
+      setAvatarUploading(false);
+    }
+  };
+
+  const handleAvatarRemoveClick = async () => {
+    if (!onRemoveProfilePicture) return;
+    setAvatarFeedback(null);
+    setAvatarUploading(true);
+    try {
+      await onRemoveProfilePicture();
+      setAvatarFeedback({
+        type: 'success',
+        text: 'Profile picture removed.',
+      });
+    } catch (err: any) {
+      setAvatarFeedback({
+        type: 'error',
+        text: err?.message || 'Failed to remove profile picture.',
+      });
+    } finally {
+      setAvatarUploading(false);
+    }
+  };
 
   const primaryNavItems: {
     id: NavPageId;
@@ -598,9 +680,18 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                   : 'justify-center'
               }`}
             >
-              <div className="w-11 h-11 rounded-full bg-[#D6F45A] text-[#17231E] font-extrabold text-[13px] tracking-tight flex items-center justify-center shrink-0 shadow-[0_3px_10px_rgba(214,244,90,0.3)] dark:shadow-none ring-2 ring-[#E4ECE8] dark:ring-[#313131]">
-                {userInitials}
-              </div>
+              {currentUser.avatarUrl ? (
+                <AvatarBadge
+                  name={currentUser.fullName}
+                  bg="#D6F45A"
+                  src={currentUser.avatarUrl}
+                  className="w-11 h-11 shadow-[0_3px_10px_rgba(214,244,90,0.3)] dark:shadow-none ring-2 ring-[#E4ECE8] dark:ring-[#313131]"
+                />
+              ) : (
+                <div className="w-11 h-11 rounded-full bg-[#D6F45A] text-[#17231E] font-extrabold text-[13px] tracking-tight flex items-center justify-center shrink-0 shadow-[0_3px_10px_rgba(214,244,90,0.3)] dark:shadow-none ring-2 ring-[#E4ECE8] dark:ring-[#313131]">
+                  {userInitials}
+                </div>
+              )}
               {isExpanded && (
                 <div className="text-left min-w-0 flex-1 pr-1">
                   <p className="text-[12.5px] font-bold text-[#17231E] truncate">
@@ -868,6 +959,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                 <AvatarBadge
                   name={currentUser.fullName}
                   bg="#D5F267"
+                  src={currentUser.avatarUrl}
                   className="w-full h-full"
                 />
               </div>
@@ -965,16 +1057,35 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
               className="bg-white rounded-2xl max-w-md w-full p-6 shadow-xl border border-[#E4ECE8]"
             >
               <div className="flex items-center justify-between mb-4">
-                <div className="flex items-center gap-2.5">
-                  <AvatarBadge
-                    name={currentUser.fullName}
-                    bg={
-                      currentUser.role === 'owner' || currentUser.role === 'super_admin'
-                        ? '#D5F267'
-                        : '#D8F3E5'
-                    }
-                    className="w-10 h-10"
-                  />
+                <div className="flex items-center gap-3">
+                  <div className="relative shrink-0">
+                    <AvatarBadge
+                      name={currentUser.fullName}
+                      bg={
+                        currentUser.role === 'owner' || currentUser.role === 'super_admin'
+                          ? '#D5F267'
+                          : '#D8F3E5'
+                      }
+                      src={currentUser.avatarUrl}
+                      className="w-14 h-14 ring-2 ring-[#D5F267]"
+                    />
+                    {isAdminProfile && onUpdateProfilePicture && (
+                      <button
+                        type="button"
+                        disabled={avatarUploading}
+                        onClick={() => avatarFileInputRef.current?.click()}
+                        title="Change profile picture"
+                        aria-label="Change profile picture"
+                        className="absolute -bottom-1 -right-1 w-6 h-6 rounded-full bg-[#17231E] text-[#D5F267] hover:bg-[#24362E] border-2 border-white flex items-center justify-center shadow-xs cursor-pointer disabled:opacity-60"
+                      >
+                        {avatarUploading ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Camera className="w-3 h-3" />
+                        )}
+                      </button>
+                    )}
+                  </div>
                   <div>
                     <h3 className="text-[15px] font-bold text-[#17231E]">
                       My Account Profile & Settings
@@ -991,6 +1102,65 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                   <X className="w-4 h-4" />
                 </button>
               </div>
+
+              {isAdminProfile && onUpdateProfilePicture && (
+                <div className="mb-4 p-3 rounded-xl bg-[#F9FBFA] border border-[#E4ECE8]">
+                  <input
+                    ref={avatarFileInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    onChange={handleAvatarFileSelected}
+                    className="hidden"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-[11.5px] font-bold text-[#17231E]">
+                        Administrator Profile Picture
+                      </p>
+                      <p className="text-[10.5px] text-[#7A8681]">
+                        PNG, JPG, WEBP or GIF up to 5 MB
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={avatarUploading}
+                        onClick={() => avatarFileInputRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#17231E] hover:bg-[#24362E] text-[#D5F267] text-[11px] font-bold cursor-pointer disabled:opacity-60"
+                      >
+                        {avatarUploading ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Camera className="w-3.5 h-3.5" />
+                        )}
+                        {currentUser.avatarUrl ? 'Change Photo' : 'Upload Photo'}
+                      </button>
+                      {currentUser.avatarUrl && onRemoveProfilePicture && (
+                        <button
+                          type="button"
+                          disabled={avatarUploading}
+                          onClick={handleAvatarRemoveClick}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#FDE6E6] hover:bg-[#F8CACA] text-[#B91C1C] text-[11px] font-bold cursor-pointer disabled:opacity-60"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {avatarFeedback && (
+                    <p
+                      className={`mt-2 text-[11px] font-semibold ${
+                        avatarFeedback.type === 'error'
+                          ? 'text-[#B91C1C]'
+                          : 'text-[#156943]'
+                      }`}
+                    >
+                      {avatarFeedback.text}
+                    </p>
+                  )}
+                </div>
+              )}
 
               <div className="p-4 rounded-xl bg-[#F4FAF6] border border-[#CDEEE0] text-[12px] space-y-2.5">
                 <div className="flex items-center justify-between">
