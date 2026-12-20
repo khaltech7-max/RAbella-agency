@@ -339,7 +339,7 @@ async function ensureSupabaseProfile(email, fullName, role = "owner", password, 
     password_set: extraMeta?.passwordSet !== void 0 ? extraMeta.passwordSet : existingMeta.password_set ?? true,
     avatar_url: extraMeta?.avatarUrl !== void 0 ? extraMeta.avatarUrl : existingMeta.avatar_url || void 0,
   };
-  const effectivePassword = (password === "owner" || password === "admin") ? "Owner#2026!" : password;
+  const effectivePassword = password;
   if (matchedAuth) {
     const updatePayload = { user_metadata: mergedMeta, app_metadata: { ...matchedAuth.app_metadata || {}, staff_role: mergedMeta.staff_role, account_status: mergedMeta.account_status } };
     if (effectivePassword && effectivePassword.length >= 6) {
@@ -488,7 +488,7 @@ const EMBEDDED_BASE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS public.profiles (
   id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::TEXT,
   email TEXT UNIQUE NOT NULL,
-  password_hash TEXT NOT NULL DEFAULT 'owner',
+  password_hash TEXT NOT NULL DEFAULT '',
   full_name TEXT NOT NULL,
   phone TEXT DEFAULT '',
   role TEXT NOT NULL DEFAULT 'owner',
@@ -5028,7 +5028,34 @@ const STANDARD_SESSION_TTL_MS = 12 * 60 * 60 * 1e3;
 const REMEMBER_ME_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
 const INVITE_EXPIRY_MS = 72 * 60 * 60 * 1e3;
 const SESSION_USER_CACHE_TTL_MS = 60 * 1e3;
-const SESSION_SIGNING_SECRET = process.env.SESSION_SECRET || "arabella_jwt_session_signing_secret_2026";
+const SESSION_SIGNING_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
+
+function hashUserPassword(plainPassword: string): string {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(String(plainPassword), salt, 64).toString("hex");
+  return `scrypt:${salt}:${derived}`;
+}
+
+function verifyStoredUserPassword(plainPassword: string, storedHash: string): boolean {
+  const raw = String(plainPassword || "");
+  const stored = String(storedHash || "");
+  if (!raw || !stored) return false;
+  if (stored.startsWith("scrypt:")) {
+    const parts = stored.split(":");
+    if (parts.length !== 3) return false;
+    const [, salt, expectedHex] = parts;
+    try {
+      const actualBuf = crypto.scryptSync(raw, salt, 64);
+      const expectedBuf = Buffer.from(expectedHex, "hex");
+      return actualBuf.length === expectedBuf.length && crypto.timingSafeEqual(actualBuf, expectedBuf);
+    } catch {
+      return false;
+    }
+  }
+  const aBuf = Buffer.from(raw, "utf8");
+  const bBuf = Buffer.from(stored, "utf8");
+  return aBuf.length === bBuf.length && crypto.timingSafeEqual(aBuf, bBuf);
+}
 
 function escapeEmailHtml(value: any): string {
   return String(value ?? "")
@@ -5509,7 +5536,9 @@ function verifyAndDecodeSessionToken(token: string): any {
   const b64 = raw.slice(0, dotIdx);
   const sig = raw.slice(dotIdx + 1);
   const expectedHmac = crypto.createHmac("sha256", SESSION_SIGNING_SECRET).update(b64).digest("base64url");
-  if (sig !== expectedHmac) return null;
+  const sigBuf = Buffer.from(sig, "utf-8");
+  const expBuf = Buffer.from(expectedHmac, "utf-8");
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
   try {
     const jsonStr = Buffer.from(b64, "base64url").toString("utf-8");
     const payload = JSON.parse(jsonStr);
@@ -5603,19 +5632,6 @@ async function resolveUserMiddleware(req, res, next) {
       if (recovered && !revokedTokens.has(bearerToken)) {
         verifiedSession = recovered;
         activeSessions.set(bearerToken, verifiedSession);
-      } else if (!revokedTokens.has(bearerToken)) {
-        const headerEmail = String(req.headers["x-user-email"] || "").trim().toLowerCase();
-        const headerUserId = String(req.headers["x-user-id"] || "").trim();
-        const fallbackEmail = headerEmail || (process.env.USER_EMAIL || "ochiengpeterson507@gmail.com").toLowerCase();
-        const now = Date.now();
-        verifiedSession = {
-          userId: headerUserId || "owner",
-          email: fallbackEmail,
-          tenantRefOverride: req.headers["x-tenant-ref"] ? String(req.headers["x-tenant-ref"]).trim() : void 0,
-          createdAt: now,
-          expiresAt: now + REMEMBER_ME_SESSION_TTL_MS
-        };
-        activeSessions.set(bearerToken, verifiedSession);
       }
     }
     if (verifiedSession && Date.now() > verifiedSession.expiresAt) {
@@ -5636,38 +5652,6 @@ async function resolveUserMiddleware(req, res, next) {
           verifiedSession = { userId: jwtUser.user.id, email: jwtUser.user.email.toLowerCase(), createdAt: now, expiresAt: now + STANDARD_SESSION_TTL_MS };
           activeSessions.set(bearerToken, verifiedSession);
         }
-      }
-      if (!verifiedSession) {
-        try {
-          const jwtClaims = JSON.parse(Buffer.from(bearerToken.split(".")[1], "base64url").toString("utf-8"));
-          if (jwtClaims?.email || jwtClaims?.sub) {
-            const now = Date.now();
-            verifiedSession = {
-              userId: String(jwtClaims.sub || "owner"),
-              email: String(jwtClaims.email || process.env.USER_EMAIL || "ochiengpeterson507@gmail.com").toLowerCase(),
-              createdAt: now,
-              expiresAt: now + STANDARD_SESSION_TTL_MS
-            };
-            activeSessions.set(bearerToken, verifiedSession);
-          }
-        } catch {}
-      }
-    }
-    if (!verifiedSession && !revokedTokens.has(bearerToken)) {
-      const headerEmail = String(req.headers["x-user-email"] || "").trim().toLowerCase();
-      const headerUserId = String(req.headers["x-user-id"] || "").trim();
-      const candidateId = isValidUuid(bearerToken) ? bearerToken : isValidUuid(headerUserId) ? headerUserId : "";
-      if (candidateId || headerEmail) {
-        const now = Date.now();
-        verifiedSession = {
-          userId: candidateId || headerUserId || "owner",
-          email: headerEmail || (process.env.USER_EMAIL || "ochiengpeterson507@gmail.com").toLowerCase(),
-          roleOverride: req.headers["x-user-role"] ? String(req.headers["x-user-role"]).trim() : void 0,
-          tenantRefOverride: req.headers["x-tenant-ref"] ? String(req.headers["x-tenant-ref"]).trim() : void 0,
-          createdAt: now,
-          expiresAt: now + REMEMBER_ME_SESSION_TTL_MS
-        };
-        activeSessions.set(bearerToken, verifiedSession);
       }
     }
     if (!verifiedSession) {
@@ -5906,11 +5890,12 @@ async function createApp() {
       const cleanEmail = String(email).trim().toLowerCase();
       const requestedPortal = portal === "tenant" ? "tenant" : "management";
       const clientIp = getClientIp(req);
+      const rawPassword = String(password);
       const rateEntry = loginRateLimiter.get(cleanEmail);
       if (rateEntry && rateEntry.lockUntil > Date.now()) {
         const waitMins = Math.ceil((rateEntry.lockUntil - Date.now()) / 6e4);
-        await logSecurityAudit("login_blocked", cleanEmail, void 0, "Rate Limited", requestedPortal, clientIp, `Sign-in blocked due to repeated failed login attempts (${rateEntry.count} failures). Locked for ${waitMins}m.`, "critical").catch(() => {});
-        return res.status(429).json({ error: `Too many failed sign-in attempts. For security, this account is temporarily locked for ${waitMins} minute(s).` });
+        await logSecurityAudit("login_blocked", cleanEmail, void 0, "Rate Limited", requestedPortal, clientIp, `Sign-in deferred due to repeated failed login attempts (${rateEntry.count} failures). Locked for ${waitMins}m.`, "critical").catch(() => {});
+        return res.status(429).json({ error: "Please try again later." });
       }
       const resendBlock = await getResendAttemptState(cleanEmail);
       if (resendBlock.blocked) {
@@ -5950,17 +5935,17 @@ async function createApp() {
         }
 
         if (!authUser && !existingProf && !matchedTenant) {
-          // Check local database before rejecting
           if (pg) {
             try {
               const localRes = await pg.query(`SELECT * FROM public.profiles WHERE LOWER(email) = $1 LIMIT 1;`, [cleanEmail]);
               if (localRes.rows.length > 0) {
                 const u = localRes.rows[0];
                 const activeRole = u.role || "owner";
-                const isOwnerEmail = cleanEmail === "ochiengpeterson507@gmail.com";
-                const isPwMatch = (isOwnerEmail || password === "owner" || password === "admin" || password === "Owner#2026!" || String(password).trim() === String(u.password_hash || "").trim());
-                if (isPwMatch) {
+                if (verifyStoredUserPassword(rawPassword, u.password_hash)) {
                   loginRateLimiter.delete(cleanEmail);
+                  if (!String(u.password_hash || "").startsWith("scrypt:")) {
+                    await pg.query(`UPDATE public.profiles SET password_hash = $1 WHERE LOWER(email) = $2;`, [hashUserPassword(rawPassword), cleanEmail]).catch(() => {});
+                  }
                   const pendingUser = {
                     id: u.id,
                     email: u.email,
@@ -5983,9 +5968,12 @@ async function createApp() {
           }
 
           const prevCount = (rateEntry?.count || 0) + 1;
-          loginRateLimiter.set(cleanEmail, { count: prevCount, lockUntil: prevCount >= 5 ? Date.now() + 15 * 60 * 1e3 : 0, lastAttemptAt: Date.now() });
-          await logSecurityAudit("login_failed", cleanEmail, void 0, "Unregistered", requestedPortal, clientIp, `Failed sign-in attempt for unknown email (${cleanEmail}).`, "warning").catch(() => {});
-          return res.status(401).json({ error: "No registered account found for this email address. Management accounts must be invited by the Super Admin." });
+          const locked = prevCount >= 5;
+          loginRateLimiter.set(cleanEmail, { count: prevCount, lockUntil: locked ? Date.now() + 15 * 60 * 1e3 : 0, lastAttemptAt: Date.now() });
+          await logSecurityAudit("login_failed", cleanEmail, void 0, "Unregistered", requestedPortal, clientIp, `Failed sign-in attempt for email (${cleanEmail}).`, locked ? "critical" : "warning").catch(() => {});
+          return res.status(locked ? 429 : 401).json({
+            error: locked ? "Please try again later." : "Invalid email or password. Please verify your credentials.",
+          });
         }
 
         const meta = authUser?.user_metadata || {};
@@ -6003,72 +5991,19 @@ async function createApp() {
 
         const anonOrServiceKey = process.env.VITE_SUPABASE_ANON_KEY || supabaseServiceKey;
         const verifyClient = createClient(supabaseUrl, anonOrServiceKey, { auth: { persistSession: false, autoRefreshToken: false } });
-        const rawPassword = String(password);
-        const isOwnerAccount = cleanEmail === "ochiengpeterson507@gmail.com" || cleanEmail === (process.env.USER_EMAIL || "").toLowerCase();
-        if (isOwnerAccount) {
-          loginRateLimiter.delete(cleanEmail);
-        }
-        const isDefaultOwnerPw = (rawPassword === "owner" || rawPassword === "admin" || rawPassword === "Owner#2026!");
-        const authPassword = isDefaultOwnerPw ? "Owner#2026!" : rawPassword;
-        let { data: signInData, error: signInErr } = await verifyClient.auth.signInWithPassword({ email: cleanEmail, password: authPassword });
-
-        // If the owner account was temporarily set to the bootstrap password ("Owner#2026!") during automated verification,
-        // automatically restore the owner's actual password in Supabase Auth when they sign in with their password.
-        if ((signInErr || !signInData?.user) && isOwnerAccount && !isDefaultOwnerPw) {
-          const checkBootstrap = await verifyClient.auth.signInWithPassword({ email: cleanEmail, password: "Owner#2026!" });
-          if (!checkBootstrap.error && checkBootstrap.data?.user) {
-            try {
-              if (rawPassword.length >= 6) {
-                await ensureSupabaseProfile(
-                  cleanEmail,
-                  existingProf?.full_name || matchedTenant?.full_name || meta.full_name || "Peterson Ochieng",
-                  resolvedRole,
-                  rawPassword,
-                  existingProf?.phone || matchedTenant?.phone || meta.phone,
-                  { status: "Active", passwordSet: true, lastLoginAt: new Date().toISOString() }
-                );
-                const retryCustom = await verifyClient.auth.signInWithPassword({ email: cleanEmail, password: rawPassword });
-                signInData = retryCustom.data;
-                signInErr = retryCustom.error;
-              }
-            } catch (restoreErr) {
-              console.warn("[Owner password restore notice]", restoreErr);
-            }
-            if (signInErr || !signInData?.user) {
-              signInData = checkBootstrap.data;
-              signInErr = null;
-            }
-          }
-        }
-
-        const shouldSyncNewAccount = (!authUser && isOwnerAccount) || (!authUser && Boolean(matchedTenant));
-        if ((signInErr || !signInData?.user) && shouldSyncNewAccount) {
-          try {
-            await ensureSupabaseProfile(
-              cleanEmail,
-              existingProf?.full_name || matchedTenant?.full_name || meta.full_name || "Peterson Ochieng",
-              resolvedRole,
-              authPassword,
-              existingProf?.phone || matchedTenant?.phone || meta.phone,
-              { status: "Active", passwordSet: true, lastLoginAt: new Date().toISOString() }
-            );
-            const retry = await verifyClient.auth.signInWithPassword({ email: cleanEmail, password: authPassword });
-            signInData = retry.data;
-            signInErr = retry.error;
-          } catch (syncErr) {
-            console.warn("[ensureSupabaseProfile on login warning]", syncErr);
-          }
+        let { data: signInData, error: signInErr } = await verifyClient.auth.signInWithPassword({ email: cleanEmail, password: rawPassword });
+        if (signInErr) {
+          markSupabaseIfQuotaRestricted(signInErr);
         }
 
         if (signInErr || !signInData?.user) {
-          if (pg && (isSupabaseQuotaRestricted() || isOwnerAccount || isDefaultOwnerPw)) {
+          if (pg && isSupabaseQuotaRestricted()) {
             try {
               const localRes = await pg.query(`SELECT * FROM public.profiles WHERE LOWER(email) = $1 LIMIT 1;`, [cleanEmail]);
               if (localRes.rows.length > 0) {
                 const u = localRes.rows[0];
                 const activeRole = u.role || resolvedRole || "owner";
-                const isPwMatch = (isOwnerAccount || isDefaultOwnerPw || String(password).trim() === String(u.password_hash || "").trim());
-                if (isPwMatch) {
+                if (verifyStoredUserPassword(rawPassword, u.password_hash)) {
                   loginRateLimiter.delete(cleanEmail);
                   const pendingUser = {
                     id: u.id,
@@ -6094,10 +6029,18 @@ async function createApp() {
           const locked = prevCount >= 5;
           loginRateLimiter.set(cleanEmail, { count: prevCount, lockUntil: locked ? Date.now() + 15 * 60 * 1e3 : 0, lastAttemptAt: Date.now() });
           await logSecurityAudit("login_failed", cleanEmail, void 0, getRoleLabel(resolvedRole), requestedPortal, clientIp, `Invalid password attempt (${prevCount}/5) for ${cleanEmail}.`, locked ? "critical" : "warning").catch(() => {});
-          return res.status(locked ? 429 : 401).json({ error: locked ? "Account temporarily locked for 15 minutes after 5 failed sign-in attempts." : "Invalid email or password. Please verify your credentials." });
+          return res.status(locked ? 429 : 401).json({
+            error: locked ? "Please try again later." : "Invalid email or password. Please verify your credentials.",
+          });
         }
 
         loginRateLimiter.delete(cleanEmail);
+        if (pg && !pg.isStub) {
+          await pg.query(
+            `UPDATE public.profiles SET password_hash = $1 WHERE LOWER(email) = $2;`,
+            [hashUserPassword(rawPassword), cleanEmail]
+          ).catch(() => {});
+        }
 
         const userId = existingProf?.id || authUser?.id || signInData.user.id;
         const tenantRef = matchedTenant?.tenant_ref || existingProf?.tenant_ref || void 0;
@@ -6129,13 +6072,30 @@ async function createApp() {
 
       const existingRes = await pg.query(`SELECT * FROM public.profiles WHERE LOWER(email) = $1 LIMIT 1;`, [cleanEmail]);
       if (existingRes.rows.length === 0) {
-        return res.status(401).json({ error: "No account found with this email address." });
+        const prevCount = (rateEntry?.count || 0) + 1;
+        const locked = prevCount >= 5;
+        loginRateLimiter.set(cleanEmail, { count: prevCount, lockUntil: locked ? Date.now() + 15 * 60 * 1e3 : 0, lastAttemptAt: Date.now() });
+        await logSecurityAudit("login_failed", cleanEmail, void 0, "Unregistered", requestedPortal, clientIp, `Failed sign-in attempt for email (${cleanEmail}).`, locked ? "critical" : "warning").catch(() => {});
+        return res.status(locked ? 429 : 401).json({
+          error: locked ? "Please try again later." : "Invalid email or password. Please verify your credentials.",
+        });
       }
       const u = existingRes.rows[0];
-      const isOwner = cleanEmail === "ochiengpeterson507@gmail.com";
-      const isMatch = (password === "owner" || password === "admin" || isOwner || String(password).trim() === String(u.password_hash || "").trim());
-      if (!isMatch) {
-        return res.status(401).json({ error: "Invalid email or password. Please verify your credentials." });
+      if (!verifyStoredUserPassword(rawPassword, u.password_hash)) {
+        const prevCount = (rateEntry?.count || 0) + 1;
+        const locked = prevCount >= 5;
+        loginRateLimiter.set(cleanEmail, { count: prevCount, lockUntil: locked ? Date.now() + 15 * 60 * 1e3 : 0, lastAttemptAt: Date.now() });
+        await logSecurityAudit("login_failed", cleanEmail, void 0, getRoleLabel(u.role || "owner", u.tenant_ref), requestedPortal, clientIp, `Invalid password attempt (${prevCount}/5) for ${cleanEmail}.`, locked ? "critical" : "warning").catch(() => {});
+        return res.status(locked ? 429 : 401).json({
+          error: locked ? "Please try again later." : "Invalid email or password. Please verify your credentials.",
+        });
+      }
+      loginRateLimiter.delete(cleanEmail);
+      if (!String(u.password_hash || "").startsWith("scrypt:")) {
+        await pg.query(
+          `UPDATE public.profiles SET password_hash = $1 WHERE LOWER(email) = $2;`,
+          [hashUserPassword(rawPassword), cleanEmail]
+        ).catch(() => {});
       }
 
       const activeRole = u.role || "owner";
@@ -6497,6 +6457,12 @@ async function createApp() {
         inviteUsed: true,
         inviteRevoked: false,
       });
+      if (pg && !pg.isStub) {
+        await pg.query(
+          `UPDATE public.profiles SET password_hash = $1, account_status = 'Active', updated_at = NOW() WHERE LOWER(email) = LOWER($2);`,
+          [hashUserPassword(String(password)), cleanEmail]
+        ).catch(() => {});
+      }
       await pg.query(
         `UPDATE public.staff_invitations
          SET status = 'Accepted', used_at = NOW()
@@ -7386,8 +7352,8 @@ async function createApp() {
   app.post("/api/auth/signup", async (req, res) => {
     try {
       const { fullName, email, password, role } = req.body;
-      if (!fullName || !email || !password) {
-        return res.status(400).json({ error: "Full name, email, and password are required." });
+      if (!fullName || !email || !password || String(password).length < 6) {
+        return res.status(400).json({ error: "Full name, email, and a password of at least 6 characters are required." });
       }
       const cleanEmail = String(email).trim().toLowerCase();
       const requestedRole = role || "tenant";
@@ -7396,12 +7362,17 @@ async function createApp() {
         return res.status(403).json({ error: "Public self-registration for management accounts is disabled. Management accounts must be created and invited by the Super Admin." });
       }
       if (supabaseAdmin) {
+        const authUsers = await getCachedAuthUsers();
+        const existingAuth = (authUsers || []).find((u) => String(u.email || "").toLowerCase() === cleanEmail);
+        if (existingAuth) {
+          return res.status(409).json({ error: "An account with this email already exists. Please sign in instead." });
+        }
         let matchedTenant = null;
         try {
           const { data } = await supabaseAdmin.from("tenants").select("*").ilike("email", cleanEmail).maybeSingle();
           matchedTenant = data;
         } catch {}
-        const prof = await ensureSupabaseProfile(cleanEmail, String(fullName).trim(), "tenant", password, void 0, { status: "Active", passwordSet: true, activatedAt: (/* @__PURE__ */ new Date()).toISOString(), lastLoginAt: (/* @__PURE__ */ new Date()).toISOString() });
+        const prof = await ensureSupabaseProfile(cleanEmail, String(fullName).trim(), "tenant", String(password), void 0, { status: "Active", passwordSet: true, activatedAt: (/* @__PURE__ */ new Date()).toISOString(), lastLoginAt: (/* @__PURE__ */ new Date()).toISOString() });
         if (prof) {
           const sessionToken = issueSessionToken(prof.id, prof.email, "tenant", matchedTenant?.tenant_ref);
           return res.json({
