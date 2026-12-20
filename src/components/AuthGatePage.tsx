@@ -174,6 +174,7 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
   const [resendCooldown, setResendCooldown] = useState<number>(0);
   const [resendingCode, setResendingCode] = useState(false);
   const otpInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const autoVerifyLockRef = useRef<string | null>(null);
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -291,6 +292,7 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
   const resetVerificationStep = (clearPassword = false) => {
     setMfaStep(false);
     setOtpDigits(['', '', '', '', '', '']);
+    autoVerifyLockRef.current = null;
     setChallengeToken(null);
     setMaskedEmail(null);
     setResendCooldown(0);
@@ -464,45 +466,72 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
     }
   };
 
+  const submitVerificationCode = async (rawCode: string) => {
+    if (!challengeToken) {
+      setErrorMsg('Please try again later.');
+      return;
+    }
+    const cleanCode = rawCode.replace(/\D/g, '').slice(0, 6);
+    if (cleanCode.length !== 6) {
+      setErrorMsg('Please enter the 6-digit verification code sent to your email.');
+      return;
+    }
+    autoVerifyLockRef.current = `${challengeToken}:${cleanCode}`;
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setLoading(true);
+    try {
+      if (onVerifyLoginCode) {
+        await onVerifyLoginCode({
+          challengeToken,
+          code: cleanCode,
+          email: email.trim(),
+          password,
+          rememberMe,
+        });
+        setPassword('');
+      } else {
+        await rentalApi.verifyLoginCode({
+          challengeToken,
+          code: cleanCode,
+          email: email.trim(),
+          password,
+        });
+        setPassword('');
+      }
+    } catch (err: any) {
+      setErrorMsg(
+        getFriendlyAuthError(err, 'Incorrect verification code. Please check and try again.')
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (view !== 'login' || !mfaStep || !challengeToken || loading || resendingCode) return;
+    if (otpDigits.some((d) => !/^\d$/.test(d))) {
+      autoVerifyLockRef.current = null;
+      return;
+    }
+    const cleanCode = otpDigits.join('');
+    const submissionKey = `${challengeToken}:${cleanCode}`;
+    if (autoVerifyLockRef.current === submissionKey) return;
+    void submitVerificationCode(cleanCode);
+  }, [view, mfaStep, challengeToken, otpDigits, loading, resendingCode]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (view === 'login' && mfaStep) {
+      await submitVerificationCode(mfaCode);
+      return;
+    }
     setErrorMsg(null);
     setSuccessMsg(null);
     setLoading(true);
 
     try {
       if (view === 'login') {
-        if (mfaStep) {
-          if (!challengeToken) {
-            setErrorMsg('Please try again later.');
-            return;
-          }
-          const cleanCode = mfaCode.replace(/\D/g, '').slice(0, 6);
-          if (cleanCode.length !== 6) {
-            setErrorMsg('Please enter the 6-digit verification code sent to your email.');
-            return;
-          }
-          if (onVerifyLoginCode) {
-            await onVerifyLoginCode({
-              challengeToken,
-              code: cleanCode,
-              email: email.trim(),
-              password,
-              rememberMe,
-            });
-            setPassword('');
-          } else {
-            await rentalApi.verifyLoginCode({
-              challengeToken,
-              code: cleanCode,
-              email: email.trim(),
-              password,
-            });
-            setPassword('');
-          }
-          return;
-        }
-
         const loginRes = await onLogin(email.trim(), password, {
           portal,
           rememberMe,
@@ -983,6 +1012,7 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
                       aria-label={`Verification code digit ${index + 1}`}
                       maxLength={index === 0 ? 6 : 1}
                       value={digit}
+                      readOnly={loading || resendingCode}
                       onChange={(e) => handleOtpDigitChange(index, e.target.value)}
                       onKeyDown={(e) => handleOtpKeyDown(index, e)}
                       onPaste={(e) => handleOtpPaste(index, e)}
