@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Lock,
   Mail,
@@ -10,13 +10,11 @@ import {
   AlertCircle,
   KeyRound,
   ShieldCheck,
+  RefreshCw,
+  ArrowLeft,
 } from 'lucide-react';
 import { rentalApi } from '../lib/apiClient';
-import {
-  DiagnosticErrorDetails,
-  SupabaseIntegrationError,
-  getSupabaseConfigDiagnostics,
-} from '../lib/supabaseClient';
+import { SupabaseIntegrationError } from '../lib/supabaseClient';
 
 export type PublicAuthView = 'login' | 'recover' | 'setup';
 export type PortalMode = 'management' | 'tenant';
@@ -34,7 +32,35 @@ interface AuthGatePageProps {
       rememberMe?: boolean;
       mfaCode?: string;
     }
-  ) => Promise<{ mfaRequired?: boolean; mfaChallengeCode?: string; message?: string } | void>;
+  ) => Promise<{
+    verificationRequired?: boolean;
+    mfaRequired?: boolean;
+    challengeToken?: string;
+    maskedEmail?: string;
+    expiresInMinutes?: number;
+    resendAfterSeconds?: number;
+    retryAfterSeconds?: number;
+    deliveryStatus?: string;
+    sandboxForwarded?: boolean;
+    message?: string;
+  } | void>;
+  onVerifyLoginCode?: (data: {
+    challengeToken: string;
+    code: string;
+    email?: string;
+    password?: string;
+    rememberMe?: boolean;
+  }) => Promise<void>;
+  onResendLoginCode?: (challengeToken: string) => Promise<{
+    challengeToken: string;
+    maskedEmail?: string;
+    expiresInMinutes?: number;
+    resendAfterSeconds?: number;
+    retryAfterSeconds?: number;
+    deliveryStatus?: string;
+    sandboxForwarded?: boolean;
+    message?: string;
+  }>;
   onSetupPassword: (data: {
     email: string;
     password: string;
@@ -99,43 +125,20 @@ function evaluatePasswordStrength(pw: string): {
   };
 }
 
-function extractDiagnosticsFromError(
-  err: any,
-  fallbackAction: string
-): { summary: string; diagnostics: DiagnosticErrorDetails } {
-  if (err instanceof SupabaseIntegrationError && err.diagnostics) {
-    return {
-      summary: err.diagnostics.supabaseError || err.message,
-      diagnostics: err.diagnostics,
-    };
-  }
-  if (err?.diagnostics && typeof err.diagnostics === 'object') {
-    return {
-      summary: err.diagnostics.supabaseError || err.message || 'Request failed.',
-      diagnostics: err.diagnostics as DiagnosticErrorDetails,
-    };
-  }
+function getFriendlyAuthError(err: any, fallback = 'Something went wrong. Please try again.'): string {
+  const raw = String(
+    err instanceof SupabaseIntegrationError && err.diagnostics?.supabaseError
+      ? err.diagnostics.supabaseError
+      : err?.diagnostics?.supabaseError || err?.message || fallback
+  ).trim();
 
-  const configDiag = getSupabaseConfigDiagnostics();
-  const rawMessage = String(err?.message || 'Authentication request failed.');
-  const is404 = rawMessage.includes('404') || err?.status === 404 || err?.statusCode === 404;
-
-  return {
-    summary: rawMessage,
-    diagnostics: {
-      failedRequest: fallbackAction,
-      statusCode: err?.status || err?.statusCode || (is404 ? 404 : 'Error'),
-      endpoint: configDiag.configured ? `${configDiag.sanitizedUrl}/auth/v1` : '/api/auth',
-      supabaseError: rawMessage,
-      category: !configDiag.configured
-        ? 'Environment Variables'
-        : is404
-        ? 'Routing'
-        : 'Authentication',
-      hint: configDiag.issueSummary || undefined,
-      timestamp: new Date().toISOString(),
-    },
-  };
+  if (
+    !raw ||
+    /failed to fetch|networkerror|abort|timeout|econnrefused|request failed with status code|supabase|pglite|postgres|sql|internal error|\/api\//i.test(raw)
+  ) {
+    return fallback;
+  }
+  return raw;
 }
 
 export const AuthGatePage: React.FC<AuthGatePageProps> = ({
@@ -144,6 +147,8 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
   redirectNotice,
   redirectMessage,
   onLogin,
+  onVerifyLoginCode,
+  onResendLoginCode,
   onSetupPassword,
   onRecoverPassword,
 }) => {
@@ -161,8 +166,14 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
   const [inviteToken, setInviteToken] = useState('');
   const [rememberMe, setRememberMe] = useState(true);
   const [mfaStep, setMfaStep] = useState(false);
-  const [mfaCode, setMfaCode] = useState('');
-  const [mfaDemoHint, setMfaDemoHint] = useState<string | null>(null);
+  const [otpDigits, setOtpDigits] = useState<string[]>(['', '', '', '', '', '']);
+  const mfaCode = otpDigits.join('');
+  const [challengeToken, setChallengeToken] = useState<string | null>(null);
+  const [maskedEmail, setMaskedEmail] = useState<string | null>(null);
+  const [expiresInMinutes, setExpiresInMinutes] = useState<number>(10);
+  const [resendCooldown, setResendCooldown] = useState<number>(0);
+  const [resendingCode, setResendingCode] = useState(false);
+  const otpInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -175,7 +186,6 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
     expiresAt?: string;
   } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [errorDiagnostics, setErrorDiagnostics] = useState<DiagnosticErrorDetails | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const activeNotice = redirectMessage || redirectNotice || null;
@@ -184,6 +194,110 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
   useEffect(() => {
     setView(initialView);
   }, [initialView]);
+
+  useEffect(() => {
+    if (!mfaStep || resendCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setResendCooldown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [mfaStep, resendCooldown]);
+
+  useEffect(() => {
+    if (!mfaStep) return;
+    const focusTimer = window.setTimeout(() => {
+      otpInputRefs.current[0]?.focus();
+    }, 40);
+    return () => window.clearTimeout(focusTimer);
+  }, [mfaStep]);
+
+  const handleOtpDigitChange = (index: number, rawValue: string) => {
+    const digitsOnly = rawValue.replace(/\D/g, '');
+    if (!digitsOnly) {
+      setOtpDigits((prev) => {
+        const next = prev.slice();
+        next[index] = '';
+        return next;
+      });
+      return;
+    }
+
+    if (digitsOnly.length > 1) {
+      const next = Array.from({ length: 6 }, (_, i) => digitsOnly[i] || '');
+      setOtpDigits(next);
+      const focusIdx = Math.min(digitsOnly.length, 5);
+      otpInputRefs.current[focusIdx]?.focus();
+      return;
+    }
+
+    setOtpDigits((prev) => {
+      const next = prev.slice();
+      next[index] = digitsOnly[0];
+      return next;
+    });
+    if (index < 5) {
+      otpInputRefs.current[index + 1]?.focus();
+    }
+  };
+
+  const handleOtpKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Backspace') {
+      e.preventDefault();
+      if (otpDigits[index]) {
+        setOtpDigits((prev) => {
+          const next = prev.slice();
+          next[index] = '';
+          return next;
+        });
+      } else if (index > 0) {
+        setOtpDigits((prev) => {
+          const next = prev.slice();
+          next[index - 1] = '';
+          return next;
+        });
+        otpInputRefs.current[index - 1]?.focus();
+      }
+      return;
+    }
+    if (e.key === 'ArrowLeft' && index > 0) {
+      e.preventDefault();
+      otpInputRefs.current[index - 1]?.focus();
+      return;
+    }
+    if (e.key === 'ArrowRight' && index < 5) {
+      e.preventDefault();
+      otpInputRefs.current[index + 1]?.focus();
+    }
+  };
+
+  const handleOtpPaste = (index: number, e: React.ClipboardEvent<HTMLInputElement>) => {
+    const pasted = e.clipboardData.getData('text').replace(/\D/g, '');
+    if (!pasted) return;
+    e.preventDefault();
+    if (pasted.length >= 6 || index === 0) {
+      setOtpDigits(Array.from({ length: 6 }, (_, i) => pasted[i] || ''));
+      otpInputRefs.current[Math.min(pasted.length - 1, 5)]?.focus();
+    } else {
+      const next = otpDigits.slice();
+      let cursor = index;
+      for (let i = 0; i < pasted.length && cursor < 6; i += 1, cursor += 1) {
+        next[cursor] = pasted[i];
+      }
+      setOtpDigits(next);
+      otpInputRefs.current[Math.min(cursor, 5)]?.focus();
+    }
+  };
+
+  const resetVerificationStep = (clearPassword = false) => {
+    setMfaStep(false);
+    setOtpDigits(['', '', '', '', '', '']);
+    setChallengeToken(null);
+    setMaskedEmail(null);
+    setResendCooldown(0);
+    if (clearPassword) {
+      setPassword('');
+    }
+  };
 
   // Auto-read invitation or password recovery query parameters (?email=...&token=...&portal=...) or Supabase Auth hash (#access_token=...&type=invite)
   useEffect(() => {
@@ -252,9 +366,7 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
           }
         })
         .catch((err: any) => {
-          const parsed = extractDiagnosticsFromError(err, 'validateInvite()');
-          setErrorMsg(parsed.summary);
-          setErrorDiagnostics(parsed.diagnostics);
+          setErrorMsg(getFriendlyAuthError(err, 'Unable to validate invitation. Please check your details.'));
         })
         .finally(() => {
           setValidatingInvite(false);
@@ -265,9 +377,8 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
   const switchPortal = (nextPortal: PortalMode) => {
     setPortal(nextPortal);
     setErrorMsg(null);
-    setErrorDiagnostics(null);
     setSuccessMsg(null);
-    setMfaStep(false);
+    resetVerificationStep(true);
     if (typeof window !== 'undefined') {
       const nextPath =
         view === 'recover'
@@ -283,9 +394,8 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
 
   const switchPublicView = (nextView: PublicAuthView) => {
     setErrorMsg(null);
-    setErrorDiagnostics(null);
     setSuccessMsg(null);
-    setMfaStep(false);
+    resetVerificationStep(true);
     setView(nextView);
     const targetPath =
       nextView === 'recover'
@@ -303,11 +413,9 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
   const handleValidateInviteClick = async () => {
     if (!email.trim() || !inviteToken.trim()) {
       setErrorMsg('Please enter both your Email Address and Invitation Code to verify.');
-      setErrorDiagnostics(null);
       return;
     }
     setErrorMsg(null);
-    setErrorDiagnostics(null);
     setSuccessMsg(null);
     setValidatingInvite(true);
     try {
@@ -322,37 +430,95 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
       setSuccessMsg(res.message);
     } catch (err: any) {
       setVerifiedInviteInfo(null);
-      const parsed = extractDiagnosticsFromError(err, 'validateInvite()');
-      setErrorMsg(parsed.summary);
-      setErrorDiagnostics(parsed.diagnostics);
+      setErrorMsg(getFriendlyAuthError(err, 'Invalid invitation code. Please check and try again.'));
     } finally {
       setValidatingInvite(false);
+    }
+  };
+
+  const handleResendVerificationCode = async () => {
+    if (!challengeToken || !onResendLoginCode || resendCooldown > 0 || resendingCode) return;
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setResendingCode(true);
+    try {
+      const res = await onResendLoginCode(challengeToken);
+      setChallengeToken(res.challengeToken);
+      setOtpDigits(['', '', '', '', '', '']);
+      if (res.maskedEmail) setMaskedEmail(res.maskedEmail);
+      if (res.expiresInMinutes) setExpiresInMinutes(res.expiresInMinutes);
+      setResendCooldown(res.resendAfterSeconds ?? 30);
+      setSuccessMsg(
+        res.message || 'A new 6-digit verification code has been sent to your email.'
+      );
+      window.setTimeout(() => otpInputRefs.current[0]?.focus(), 40);
+    } catch (err: any) {
+      setErrorMsg(getFriendlyAuthError(err, 'Please try again later.'));
+      if (typeof err?.retryAfterSeconds === 'number' && err.retryAfterSeconds > 0) {
+        setResendCooldown(err.retryAfterSeconds);
+      } else {
+        setResendCooldown(0);
+      }
+    } finally {
+      setResendingCode(false);
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    setErrorDiagnostics(null);
     setSuccessMsg(null);
     setLoading(true);
 
     try {
       if (view === 'login') {
+        if (mfaStep) {
+          if (!challengeToken) {
+            setErrorMsg('Please try again later.');
+            return;
+          }
+          const cleanCode = mfaCode.replace(/\D/g, '').slice(0, 6);
+          if (cleanCode.length !== 6) {
+            setErrorMsg('Please enter the 6-digit verification code sent to your email.');
+            return;
+          }
+          if (onVerifyLoginCode) {
+            await onVerifyLoginCode({
+              challengeToken,
+              code: cleanCode,
+              email: email.trim(),
+              password,
+              rememberMe,
+            });
+            setPassword('');
+          } else {
+            await rentalApi.verifyLoginCode({
+              challengeToken,
+              code: cleanCode,
+              email: email.trim(),
+              password,
+            });
+            setPassword('');
+          }
+          return;
+        }
+
         const loginRes = await onLogin(email.trim(), password, {
           portal,
           rememberMe,
-          mfaCode: mfaStep ? mfaCode.trim() : undefined,
         });
-        if (loginRes && loginRes.mfaRequired) {
+        if (loginRes && (loginRes.verificationRequired || loginRes.mfaRequired)) {
           setMfaStep(true);
-          if (loginRes.mfaChallengeCode) {
-            setMfaDemoHint(loginRes.mfaChallengeCode);
+          setOtpDigits(['', '', '', '', '', '']);
+          setChallengeToken(loginRes.challengeToken || null);
+          setMaskedEmail(loginRes.maskedEmail || null);
+          setExpiresInMinutes(loginRes.expiresInMinutes || 10);
+          setResendCooldown(loginRes.resendAfterSeconds ?? 30);
+          if (loginRes.sandboxForwarded && loginRes.message) {
+            setSuccessMsg(loginRes.message);
+          } else {
+            setSuccessMsg(null);
           }
-          setSuccessMsg(
-            loginRes.message ||
-              'Security verification required: Enter your 6-digit verification code to continue.'
-          );
         }
       } else if (view === 'recover') {
         const res = await onRecoverPassword(email.trim(), portal);
@@ -401,15 +567,11 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
         }
       }
     } catch (err: any) {
-      const actionLabel =
-        view === 'login'
-          ? 'supabase.auth.signInWithPassword()'
-          : view === 'recover'
-          ? 'supabase.auth.resetPasswordForEmail()'
-          : 'supabase.auth.updateUser() / setupPassword()';
-      const parsed = extractDiagnosticsFromError(err, actionLabel);
-      setErrorMsg(parsed.summary);
-      setErrorDiagnostics(parsed.diagnostics);
+      const fallbackMsg =
+        view === 'login' && mfaStep
+          ? 'Incorrect verification code. Please check and try again.'
+          : 'Unable to sign in right now. Please try again.';
+      setErrorMsg(getFriendlyAuthError(err, fallbackMsg));
     } finally {
       setLoading(false);
     }
@@ -494,84 +656,104 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
       {/* Center White Authentication Card (Compact, Balanced, Fits Standard Screens) */}
       <main className="relative z-10 flex-1 flex items-center justify-center px-4 py-2 sm:py-3">
         <div className="w-[92%] sm:w-full max-w-[430px] bg-white/98 dark:bg-[#212121]/95 backdrop-blur-xs rounded-[24px] sm:rounded-[28px] px-5 py-5 sm:px-7 sm:py-6 shadow-[0_16px_45px_rgba(16,34,24,0.12)] dark:shadow-[0_24px_60px_rgba(0,0,0,0.55)] border border-white dark:border-[#313131] border-b-[3px] border-b-[#9FE224] dark:border-b-[#AED654]">
-          {/* Card Top Header: Circular Light-Green Property Icon + Welcome Back */}
-          <div className="flex items-center gap-3 sm:gap-3.5 mb-3.5">
-            <div className="w-[46px] h-[46px] sm:w-[52px] sm:h-[52px] rounded-full bg-[#E1F3B8] dark:bg-[#272E2A] border border-transparent dark:border-[#3B463F] flex items-center justify-center shrink-0 text-[#124E0E] dark:text-[#CBEB7E]">
-              {/* Refined Property House Icon matching reference */}
-              <svg
-                viewBox="0 0 48 48"
-                className="w-6 h-6 sm:w-7 sm:h-7"
-                fill="none"
-                aria-hidden="true"
-              >
-                <path
-                  d="M6 23.5L24 8.5L42 23.5"
-                  stroke="currentColor"
-                  strokeWidth="3.4"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-                <path
-                  d="M11.5 23.5L24 13L36.5 23.5V39C36.5 39.8284 35.8284 40.5 35 40.5H13C12.1716 40.5 11.5 39.8284 11.5 39V23.5Z"
-                  fill="currentColor"
-                />
-                <rect x="20" y="25.5" width="3.3" height="3.3" rx="0.4" className="fill-[#E1F3B8] dark:fill-[#272E2A]" />
-                <rect x="24.7" y="25.5" width="3.3" height="3.3" rx="0.4" className="fill-[#E1F3B8] dark:fill-[#272E2A]" />
-                <rect x="20" y="30.2" width="3.3" height="3.3" rx="0.4" className="fill-[#E1F3B8] dark:fill-[#272E2A]" />
-                <rect x="24.7" y="30.2" width="3.3" height="3.3" rx="0.4" className="fill-[#E1F3B8] dark:fill-[#272E2A]" />
-              </svg>
-            </div>
-
-            <div className="min-w-0">
-              <h1 className="text-[22px] sm:text-[26px] font-extrabold text-[#111C21] tracking-tight leading-tight">
-                {view === 'recover' ? 'Reset Password' : 'Welcome Back'}
+          {/* Card Top Header */}
+          {view === 'login' && mfaStep ? (
+            <div className="text-center pt-1 pb-3">
+              <h1 className="text-[24px] sm:text-[27px] font-extrabold text-[#111C21] dark:text-[#F4F5F4] tracking-tight leading-tight">
+                Verification Code
               </h1>
-              <p className="text-[12px] sm:text-[12.5px] text-[#3B474C] font-normal mt-0.5">
-                {view === 'login'
-                  ? 'Sign in to access your ARabella agency account'
-                  : view === 'setup'
-                  ? 'Activate your invitation & set password'
-                  : 'Enter your email to receive a reset code'}
+              <p className="text-[13px] text-[#48554E] dark:text-[#A3B0A8] mt-1.5 leading-snug">
+                We sent a 6-digit code to{' '}
+                <span className="font-semibold text-[#111C21] dark:text-[#F4F5F4]">
+                  {maskedEmail || email}
+                </span>
+                .
+              </p>
+              <p className="text-[11.5px] text-[#66756D] dark:text-[#8E9B94] mt-1 tabular-nums">
+                Expires in {expiresInMinutes} minutes
               </p>
             </div>
-          </div>
+          ) : (
+            <>
+              <div className="flex items-center gap-3 sm:gap-3.5 mb-3.5">
+                <div className="w-[46px] h-[46px] sm:w-[52px] sm:h-[52px] rounded-full bg-[#E1F3B8] dark:bg-[#272E2A] border border-transparent dark:border-[#3B463F] flex items-center justify-center shrink-0 text-[#124E0E] dark:text-[#CBEB7E]">
+                  {/* Refined Property House Icon matching reference */}
+                  <svg
+                    viewBox="0 0 48 48"
+                    className="w-6 h-6 sm:w-7 sm:h-7"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M6 23.5L24 8.5L42 23.5"
+                      stroke="currentColor"
+                      strokeWidth="3.4"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                    <path
+                      d="M11.5 23.5L24 13L36.5 23.5V39C36.5 39.8284 35.8284 40.5 35 40.5H13C12.1716 40.5 11.5 39.8284 11.5 39V23.5Z"
+                      fill="currentColor"
+                    />
+                    <rect x="20" y="25.5" width="3.3" height="3.3" rx="0.4" className="fill-[#E1F3B8] dark:fill-[#272E2A]" />
+                    <rect x="24.7" y="25.5" width="3.3" height="3.3" rx="0.4" className="fill-[#E1F3B8] dark:fill-[#272E2A]" />
+                    <rect x="20" y="30.2" width="3.3" height="3.3" rx="0.4" className="fill-[#E1F3B8] dark:fill-[#272E2A]" />
+                    <rect x="24.7" y="30.2" width="3.3" height="3.3" rx="0.4" className="fill-[#E1F3B8] dark:fill-[#272E2A]" />
+                  </svg>
+                </div>
 
-          {/* Segmented Authentication Navigation Tabs: Only Sign In & Activate Invite */}
-          <div
-            role="tablist"
-            aria-label="Authentication options"
-            className="grid grid-cols-2 p-1 rounded-full bg-[#F2F4F6] dark:bg-[#282828] border border-transparent dark:border-[#313131] mb-3 text-[11.5px] sm:text-[12px]"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={view === 'login' || view === 'recover'}
-              onClick={() => switchPublicView('login')}
-              className={`py-1.5 px-3 rounded-full flex items-center justify-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
-                view === 'login' || view === 'recover'
-                  ? 'bg-[#A6E221] text-[#111C15] font-bold shadow-[0_2px_6px_rgba(166,226,33,0.30)] dark:shadow-none'
-                  : 'text-[#232F34] hover:text-[#111C21] font-semibold'
-              }`}
-            >
-              <User className="w-3.5 h-3.5 shrink-0 stroke-[2.2]" />
-              <span>Sign In</span>
-            </button>
+                <div className="min-w-0">
+                  <h1 className="text-[22px] sm:text-[26px] font-extrabold text-[#111C21] dark:text-[#F4F5F4] tracking-tight leading-tight">
+                    {view === 'recover' ? 'Reset Password' : 'Welcome Back'}
+                  </h1>
+                  <p className="text-[12px] sm:text-[12.5px] text-[#3B474C] dark:text-[#A3B0A8] font-normal mt-0.5">
+                    {view === 'login'
+                      ? 'Sign in to access your ARabella agency account'
+                      : view === 'setup'
+                      ? 'Activate your invitation & set password'
+                      : 'Enter your email to receive a reset code'}
+                  </p>
+                </div>
+              </div>
 
-            <button
-              type="button"
-              role="tab"
-              aria-selected={view === 'setup'}
-              onClick={() => switchPublicView('setup')}
-              className={`py-1.5 px-3 rounded-full flex items-center justify-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
-                view === 'setup'
-                  ? 'bg-[#A6E221] text-[#111C15] font-bold shadow-[0_2px_6px_rgba(166,226,33,0.30)] dark:shadow-none'
-                  : 'text-[#232F34] hover:text-[#111C21] font-semibold'
-              }`}
-            >
-              <Mail className="w-3.5 h-3.5 shrink-0 stroke-[2.1]" />
-              <span>Activate Invite</span>
-            </button>
-          </div>
+              {/* Segmented Authentication Navigation Tabs: Only Sign In & Activate Invite */}
+              <div
+                role="tablist"
+                aria-label="Authentication options"
+                className="grid grid-cols-2 p-1 rounded-full bg-[#F2F4F6] dark:bg-[#282828] border border-transparent dark:border-[#313131] mb-3 text-[11.5px] sm:text-[12px]"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={view === 'login' || view === 'recover'}
+                  onClick={() => switchPublicView('login')}
+                  className={`py-1.5 px-3 rounded-full flex items-center justify-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
+                    view === 'login' || view === 'recover'
+                      ? 'bg-[#A6E221] text-[#111C15] font-bold shadow-[0_2px_6px_rgba(166,226,33,0.30)] dark:shadow-none'
+                      : 'text-[#232F34] dark:text-[#B4C0BA] hover:text-[#111C21] dark:hover:text-white font-semibold'
+                  }`}
+                >
+                  <User className="w-3.5 h-3.5 shrink-0 stroke-[2.2]" />
+                  <span>Sign In</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={view === 'setup'}
+                  onClick={() => switchPublicView('setup')}
+                  className={`py-1.5 px-3 rounded-full flex items-center justify-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
+                    view === 'setup'
+                      ? 'bg-[#A6E221] text-[#111C15] font-bold shadow-[0_2px_6px_rgba(166,226,33,0.30)] dark:shadow-none'
+                      : 'text-[#232F34] dark:text-[#B4C0BA] hover:text-[#111C21] dark:hover:text-white font-semibold'
+                  }`}
+                >
+                  <Mail className="w-3.5 h-3.5 shrink-0 stroke-[2.1]" />
+                  <span>Activate Invite</span>
+                </button>
+              </div>
+            </>
+          )}
 
           {/* Redirect Notice if unauthenticated user tried accessing a protected route */}
           {activeNotice && !errorMsg && !successMsg && (
@@ -581,42 +763,14 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
             </div>
           )}
 
-          {/* Error Banner with Diagnostic Details */}
+          {/* Error Banner */}
           {errorMsg && (
             <div
               role="alert"
-              className="mb-3 px-3.5 py-2.5 rounded-xl bg-[#FEE2E2] border border-[#FECACA] text-[#B91C1C] text-[12px] space-y-1.5"
+              className="mb-3 px-3.5 py-2.5 rounded-xl bg-[#FEE2E2] border border-[#FECACA] text-[#B91C1C] text-[12px] font-semibold flex items-start gap-2"
             >
-              <div className="font-semibold flex items-start gap-2">
-                <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                <span>{errorMsg}</span>
-              </div>
-              {errorDiagnostics && (
-                <div className="pl-5 pt-1 border-t border-[#FECACA]/80 text-[11px] text-[#7F1D1D] font-mono space-y-0.5 break-all">
-                  <div>
-                    <span className="font-bold">Request:</span> {errorDiagnostics.failedRequest}
-                  </div>
-                  <div>
-                    <span className="font-bold">Status Code:</span>{' '}
-                    {String(errorDiagnostics.statusCode)}
-                  </div>
-                  <div>
-                    <span className="font-bold">Endpoint:</span> {errorDiagnostics.endpoint}
-                  </div>
-                  <div>
-                    <span className="font-bold">Supabase Error:</span>{' '}
-                    {errorDiagnostics.supabaseError}
-                  </div>
-                  <div>
-                    <span className="font-bold">Category:</span> {errorDiagnostics.category}
-                  </div>
-                  {errorDiagnostics.hint && (
-                    <div className="font-sans text-[11px] text-[#991B1B] pt-0.5">
-                      <span className="font-bold">Diagnostic Hint:</span> {errorDiagnostics.hint}
-                    </div>
-                  )}
-                </div>
-              )}
+              <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>{errorMsg}</span>
             </div>
           )}
 
@@ -652,7 +806,8 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
 
           {/* Authentication Form with Compact Heights & Tight Gaps */}
           <form onSubmit={handleSubmit} className="space-y-2.5">
-            {/* Email Address Field */}
+            {/* Email Address Field (hidden during step 2 OTP verification) */}
+            {!(view === 'login' && mfaStep) && (
             <div>
               <label
                 htmlFor="rentify-auth-email"
@@ -672,6 +827,7 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
                 className="w-full h-11 px-4 py-2 rounded-full bg-[#F5F6F8] border border-[#E2E6EA] text-[13px] sm:text-[13.5px] text-[#111C21] placeholder-[#7B8790] focus:bg-white focus:border-[#9BE022] focus:outline-none focus:ring-2 focus:ring-[#A6E221]/25 transition-all"
               />
             </div>
+            )}
 
             {/* Invitation or Recovery Code Field (Activate Invite Tab) */}
             {view === 'setup' && (
@@ -704,8 +860,8 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
               </div>
             )}
 
-            {/* Password Field (Sign In & Activate Invite Tabs) */}
-            {view !== 'recover' && (
+            {/* Password Field (Sign In Step 1 & Activate Invite Tabs) */}
+            {view !== 'recover' && !(view === 'login' && mfaStep) && (
               <div>
                 <label
                   htmlFor="rentify-auth-password"
@@ -806,37 +962,44 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
               </div>
             )}
 
-            {/* Optional Privileged Role Multi-Factor Authentication (MFA) Step */}
+            {/* Step 2: 6-Box Verification Code Input */}
             {view === 'login' && mfaStep && (
-              <div className="p-3 rounded-2xl bg-[#F4FAF6] border border-[#9BE022] space-y-1.5">
-                <label
-                  htmlFor="rentify-mfa-code"
-                  className="flex items-center justify-between text-[12px] font-bold text-[#142024]"
+              <div className="pt-1 pb-2">
+                <div
+                  role="group"
+                  aria-label="6-digit verification code"
+                  className="grid grid-cols-6 gap-2 sm:gap-2.5 max-w-[336px] mx-auto"
                 >
-                  <span className="flex items-center gap-1.5">
-                    <ShieldCheck className="w-3.5 h-3.5 text-[#2E6F18]" />
-                    Security Verification Code (2FA)
-                  </span>
-                  {mfaDemoHint && (
-                    <span className="font-mono text-[10.5px] bg-[#E1F3B8] px-2 py-0.5 rounded text-[#124E0E]">
-                      Code: {mfaDemoHint}
-                    </span>
-                  )}
-                </label>
-                <input
-                  id="rentify-mfa-code"
-                  type="text"
-                  required
-                  value={mfaCode}
-                  onChange={(e) => setMfaCode(e.target.value)}
-                  placeholder="Enter 6-digit security code"
-                  className="w-full h-10 px-4 py-2 rounded-full bg-white border border-[#CBE896] text-[13px] font-mono tracking-widest text-center text-[#111C21] focus:outline-none focus:ring-2 focus:ring-[#A6E221]"
-                />
+                  {otpDigits.map((digit, index) => (
+                    <input
+                      key={index}
+                      ref={(el) => {
+                        otpInputRefs.current[index] = el;
+                      }}
+                      id={index === 0 ? 'rentify-mfa-code' : `rentify-mfa-code-${index}`}
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete={index === 0 ? 'one-time-code' : 'off'}
+                      aria-label={`Verification code digit ${index + 1}`}
+                      maxLength={index === 0 ? 6 : 1}
+                      value={digit}
+                      onChange={(e) => handleOtpDigitChange(index, e.target.value)}
+                      onKeyDown={(e) => handleOtpKeyDown(index, e)}
+                      onPaste={(e) => handleOtpPaste(index, e)}
+                      onFocus={(e) => e.currentTarget.select()}
+                      className={`w-full h-12 sm:h-[52px] rounded-[13px] border text-center text-[20px] sm:text-[22px] font-bold font-mono tabular-nums transition-all focus:outline-none focus:bg-white dark:focus:bg-[#232323] focus:border-[#7CC618] dark:focus:border-[#A6E221] focus:ring-[3px] focus:ring-[#A6E221]/30 ${
+                        digit
+                          ? 'bg-white dark:bg-[#252A26] border-[#96D820] dark:border-[#7AA932] text-[#111C21] dark:text-[#F4F5F4]'
+                          : 'bg-[#F7F9FA] dark:bg-[#2A2A2A] border-[#DCE3E8] dark:border-[#3D3D3D] text-[#111C21] dark:text-[#F4F5F4]'
+                      }`}
+                    />
+                  ))}
+                </div>
               </div>
             )}
 
             {/* Remember Me & Forgot Password Row */}
-            {view === 'login' && (
+            {view === 'login' && !mfaStep && (
               <div className="flex items-center justify-between pt-0.5 px-1">
                 <label className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#374247] cursor-pointer">
                   <input
@@ -869,32 +1032,74 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({
               </div>
             )}
 
-            {/* Primary CTA Button (Compact 44px Height, Easy to Click) */}
-            <div className="pt-1">
+            {/* Primary CTA Button */}
+            <div className={view === 'login' && mfaStep ? 'pt-2 max-w-[336px] mx-auto' : 'pt-1'}>
               <button
                 type="submit"
-                disabled={loading}
-                className="w-full h-11 py-2.5 px-5 rounded-full bg-gradient-to-r from-[#A9E522] to-[#9BE01C] hover:from-[#9BD618] hover:to-[#8DC912] active:scale-[0.995] disabled:opacity-60 disabled:cursor-not-allowed text-[#111C15] font-bold text-[14px] shadow-[0_6px_16px_rgba(155,224,28,0.30)] transition-all flex items-center justify-center gap-2 cursor-pointer"
+                disabled={
+                  loading ||
+                  (view === 'login' && mfaStep && (!challengeToken || otpDigits.some((d) => !d)))
+                }
+                className={`w-full py-2.5 px-5 bg-gradient-to-r from-[#A9E522] to-[#9BE01C] hover:from-[#9BD618] hover:to-[#8DC912] active:scale-[0.995] disabled:opacity-60 disabled:cursor-not-allowed text-[#111C15] font-bold shadow-[0_6px_16px_rgba(155,224,28,0.30)] transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                  view === 'login' && mfaStep ? 'h-12 rounded-[14px] text-[14.5px]' : 'h-11 rounded-full text-[14px]'
+                }`}
               >
-                <Lock className="w-3.5 h-3.5 stroke-[2.3]" />
+                {!(view === 'login' && mfaStep) && <Lock className="w-3.5 h-3.5 stroke-[2.3]" />}
                 <span>
                   {loading
                     ? view === 'login'
-                      ? 'Signing In...'
+                      ? mfaStep
+                        ? 'Verifying Account...'
+                        : 'Sending Verification Code...'
                       : view === 'recover'
                       ? 'Sending Recovery Code...'
                       : 'Activating Account...'
                     : view === 'login'
                     ? mfaStep
-                      ? 'Verify & Enter Dashboard'
+                      ? 'Verify Account'
                       : 'Sign In to Dashboard'
                     : view === 'recover'
                     ? 'Send Recovery Code'
                     : 'Set Password & Activate'}
                 </span>
-                {!loading && <ArrowRight className="w-3.5 h-3.5 stroke-[2.3]" />}
+                {!loading && !(view === 'login' && mfaStep) && (
+                  <ArrowRight className="w-3.5 h-3.5 stroke-[2.3]" />
+                )}
               </button>
             </div>
+
+            {/* Resend & Back Controls below Verify Account CTA */}
+            {view === 'login' && mfaStep && (
+              <div className="max-w-[336px] mx-auto pt-2 flex items-center justify-between gap-2 text-[11.5px]">
+                <button
+                  type="button"
+                  disabled={resendingCode || resendCooldown > 0 || !challengeToken}
+                  onClick={handleResendVerificationCode}
+                  className="inline-flex items-center gap-1.5 font-bold cursor-pointer disabled:cursor-not-allowed text-[#2E6F18] dark:text-[#A6E221] hover:text-[#1E4F0E] disabled:text-[#7B8790] dark:disabled:text-[#7A8680]"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${resendingCode ? 'animate-spin' : ''}`}
+                  />
+                  {resendingCode
+                    ? 'Sending...'
+                    : resendCooldown > 0
+                    ? `Resend code in ${resendCooldown}s`
+                    : 'Resend code'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg(null);
+                    setSuccessMsg(null);
+                    resetVerificationStep(true);
+                  }}
+                  className="inline-flex items-center gap-1 font-semibold text-[#5A6762] dark:text-[#A3B0A8] hover:text-[#142024] dark:hover:text-white cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  Back to Sign In
+                </button>
+              </div>
+            )}
           </form>
         </div>
       </main>

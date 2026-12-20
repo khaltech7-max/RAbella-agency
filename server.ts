@@ -953,6 +953,31 @@ async function initPostgresDatabase() {
     await pg.exec(`ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS avatar_url TEXT DEFAULT '';`).catch(() => {});
 
     await pg.exec(`
+      CREATE TABLE IF NOT EXISTS public.login_verification_codes (
+        challenge_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        email TEXT NOT NULL,
+        code_hash TEXT NOT NULL,
+        salt TEXT NOT NULL,
+        expires_at BIGINT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 5,
+        resend_count INTEGER NOT NULL DEFAULT 0,
+        used BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `).catch(() => {});
+
+    await pg.exec(`
+      CREATE TABLE IF NOT EXISTS public.otp_resend_blocks (
+        key TEXT PRIMARY KEY,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        lock_until BIGINT NOT NULL DEFAULT 0,
+        updated_at BIGINT NOT NULL DEFAULT 0
+      );
+    `).catch(() => {});
+
+    await pg.exec(`
       INSERT INTO public.profiles (id, email, password_hash, full_name, role, job_title, assigned_property_name, account_status, avatar_bg)
       VALUES
         ('1319d77b-3da7-4efd-aca1-b2426024e1ad', 'ochiengpeterson507@gmail.com', 'owner', 'Peterson Ochieng', 'owner', 'Super Admin (Owner)', 'All Properties', 'Active', '#D5F267')
@@ -4988,11 +5013,486 @@ const activeSessions = /* @__PURE__ */ new Map();
 const revokedTokens = /* @__PURE__ */ new Set();
 const loginRateLimiter = /* @__PURE__ */ new Map();
 const pendingMfaChallenges = /* @__PURE__ */ new Map();
+const consumedChallengeIds = /* @__PURE__ */ new Map();
+const otpVerifyRateLimiter = /* @__PURE__ */ new Map();
+const resendRateLimiter = /* @__PURE__ */ new Map();
+const LOGIN_OTP_EXPIRY_MS = 10 * 60 * 1e3;
+const LOGIN_OTP_RESEND_COOLDOWN_MS = 30 * 1e3;
+const LOGIN_OTP_MAX_ATTEMPTS = 5;
+const LOGIN_OTP_MAX_RESENDS = 3;
+const LOGIN_OTP_RESEND_BLOCK_MS = 5 * 60 * 1e3;
+const LOGIN_OTP_RESEND_WINDOW_MS = 15 * 60 * 1e3;
+const LOGIN_OTP_EMAIL_MAX_FAILURES = 10;
+const LOGIN_OTP_LOCK_MS = 15 * 60 * 1e3;
 const STANDARD_SESSION_TTL_MS = 12 * 60 * 60 * 1e3;
 const REMEMBER_ME_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
 const INVITE_EXPIRY_MS = 72 * 60 * 60 * 1e3;
 const SESSION_USER_CACHE_TTL_MS = 60 * 1e3;
 const SESSION_SIGNING_SECRET = process.env.SESSION_SECRET || "arabella_jwt_session_signing_secret_2026";
+
+function escapeEmailHtml(value: any): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function maskEmailAddress(email: string): string {
+  const clean = String(email || "").trim().toLowerCase();
+  const atIdx = clean.indexOf("@");
+  if (atIdx <= 0) return clean;
+  const local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx + 1);
+  if (local.length <= 2) return `${local[0] || "*"}***@${domain}`;
+  if (local.length <= 4) return `${local.slice(0, 1)}***${local.slice(-1)}@${domain}`;
+  return `${local.slice(0, 2)}***${local.slice(-2)}@${domain}`;
+}
+
+function hashLoginOtpCode(code: string, salt: string): string {
+  return crypto.createHmac("sha256", salt).update(String(code)).digest("hex");
+}
+
+function timingSafeHexEqual(aHex: string, bHex: string): boolean {
+  try {
+    const aBuf = Buffer.from(String(aHex || ""), "hex");
+    const bBuf = Buffer.from(String(bHex || ""), "hex");
+    if (aBuf.length === 0 || aBuf.length !== bBuf.length) return false;
+    return crypto.timingSafeEqual(aBuf, bBuf);
+  } catch {
+    return false;
+  }
+}
+
+function signLoginChallengeToken(payload: Record<string, any>): string {
+  const b64 = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const sig = crypto.createHmac("sha256", SESSION_SIGNING_SECRET).update(`lvc:${b64}`).digest("base64url");
+  return `lvc_${b64}.${sig}`;
+}
+
+function verifyLoginChallengeToken(token: string): any {
+  if (!token || typeof token !== "string" || !token.startsWith("lvc_")) return null;
+  const raw = token.slice(4);
+  const dotIdx = raw.indexOf(".");
+  if (dotIdx === -1) return null;
+  const b64 = raw.slice(0, dotIdx);
+  const sig = raw.slice(dotIdx + 1);
+  const expectedSig = crypto.createHmac("sha256", SESSION_SIGNING_SECRET).update(`lvc:${b64}`).digest("base64url");
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(b64, "base64url").toString("utf-8"));
+    if (!payload || typeof payload !== "object" || !payload.challengeId || !payload.email || !payload.codeHash || !payload.salt || !payload.expiresAt) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function pruneExpiredLoginChallenges() {
+  const now = Date.now();
+  for (const [k, v] of pendingMfaChallenges.entries()) {
+    if (!v || now > Number(v.expiresAt || 0) + 60 * 1e3) {
+      pendingMfaChallenges.delete(k);
+    }
+  }
+  for (const [k, exp] of consumedChallengeIds.entries()) {
+    if (now > Number(exp || 0)) {
+      consumedChallengeIds.delete(k);
+    }
+  }
+  for (const [k, entry] of otpVerifyRateLimiter.entries()) {
+    if (entry && entry.lockUntil < now && now - (entry.lastAttemptAt || 0) > LOGIN_OTP_LOCK_MS) {
+      otpVerifyRateLimiter.delete(k);
+    }
+  }
+  for (const [k, entry] of resendRateLimiter.entries()) {
+    if (!entry) {
+      resendRateLimiter.delete(k);
+      continue;
+    }
+    const lockExpired = entry.lockUntil > 0 && now >= entry.lockUntil;
+    const windowExpired = entry.lockUntil === 0 && now - (entry.updatedAt || 0) > LOGIN_OTP_RESEND_WINDOW_MS;
+    if (lockExpired || windowExpired) {
+      resendRateLimiter.delete(k);
+    }
+  }
+}
+
+function formatBlockDuration(seconds: number): string {
+  const safe = Math.max(0, Math.ceil(Number(seconds) || 0));
+  if (safe >= 60) {
+    const mins = Math.floor(safe / 60);
+    const secs = safe % 60;
+    return `${mins}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${safe}s`;
+}
+
+function buildResendLimitKey(email: string): string {
+  return `email:${String(email || "").trim().toLowerCase()}`;
+}
+
+async function getResendAttemptState(email: string): Promise<{
+  attempts: number;
+  lockUntil: number;
+  retryAfterSeconds: number;
+  blocked: boolean;
+}> {
+  const key = buildResendLimitKey(email);
+  const now = Date.now();
+  let attempts = 0;
+  let lockUntil = 0;
+  let updatedAt = 0;
+
+  const mem = resendRateLimiter.get(key);
+  if (mem) {
+    attempts = Number(mem.attempts || 0);
+    lockUntil = Number(mem.lockUntil || 0);
+    updatedAt = Number(mem.updatedAt || 0);
+  }
+
+  try {
+    const dbRes = await pg.query(
+      `SELECT attempts, lock_until, updated_at FROM public.otp_resend_blocks WHERE key = $1 LIMIT 1;`,
+      [key]
+    );
+    const row = dbRes?.rows?.[0];
+    if (row) {
+      const dbAttempts = Number(row.attempts || 0);
+      const dbLockUntil = Number(row.lock_until || 0);
+      const dbUpdatedAt = Number(row.updated_at || 0);
+      if (dbLockUntil > lockUntil || (dbLockUntil === lockUntil && dbAttempts > attempts)) {
+        attempts = dbAttempts;
+        lockUntil = dbLockUntil;
+        updatedAt = Math.max(updatedAt, dbUpdatedAt);
+        resendRateLimiter.set(key, { attempts, lockUntil, updatedAt });
+      }
+    }
+  } catch {}
+
+  const lockExpired = lockUntil > 0 && now >= lockUntil;
+  const windowExpired = lockUntil === 0 && updatedAt > 0 && now - updatedAt > LOGIN_OTP_RESEND_WINDOW_MS;
+  if (lockExpired || windowExpired) {
+    resendRateLimiter.delete(key);
+    await pg.query(`DELETE FROM public.otp_resend_blocks WHERE key = $1;`, [key]).catch(() => {});
+    return { attempts: 0, lockUntil: 0, retryAfterSeconds: 0, blocked: false };
+  }
+
+  if (lockUntil > now) {
+    const retryAfterSeconds = Math.ceil((lockUntil - now) / 1e3);
+    return { attempts, lockUntil, retryAfterSeconds, blocked: true };
+  }
+
+  return { attempts, lockUntil: 0, retryAfterSeconds: 0, blocked: false };
+}
+
+async function recordResendAttempt(email: string, attempts: number, lockUntil: number) {
+  const key = buildResendLimitKey(email);
+  const now = Date.now();
+  const safeAttempts = Math.max(0, Math.floor(Number(attempts) || 0));
+  const safeLockUntil = Math.max(0, Math.floor(Number(lockUntil) || 0));
+  resendRateLimiter.set(key, { attempts: safeAttempts, lockUntil: safeLockUntil, updatedAt: now });
+  await pg.query(
+    `INSERT INTO public.otp_resend_blocks (key, attempts, lock_until, updated_at)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (key) DO UPDATE SET attempts = EXCLUDED.attempts, lock_until = EXCLUDED.lock_until, updated_at = EXCLUDED.updated_at;`,
+    [key, safeAttempts, safeLockUntil, now]
+  ).catch(() => {});
+}
+
+async function clearResendRateLimit(email: string) {
+  const key = buildResendLimitKey(email);
+  resendRateLimiter.delete(key);
+  await pg.query(`DELETE FROM public.otp_resend_blocks WHERE key = $1;`, [key]).catch(() => {});
+}
+
+async function dispatchLoginVerificationEmail(params: {
+  recipientEmail: string;
+  recipientName: string;
+  roleLabel: string;
+  portal: "management" | "tenant";
+  clientIp: string;
+  code: string;
+  expiresMinutes: number;
+}) {
+  const safeName = escapeEmailHtml(params.recipientName || params.recipientEmail);
+  const safeRole = escapeEmailHtml(params.roleLabel || "User");
+  const safePortal = params.portal === "tenant" ? "Tenant Portal" : "Management Portal";
+  const safeIp = escapeEmailHtml(params.clientIp || "Unknown");
+  const safeCode = escapeEmailHtml(params.code);
+  const spacedCode = safeCode.split("").join(" ");
+  const subject = `ARabella agency Sign-In Verification Code: ${params.code}`;
+  const html = `
+    <div style="font-family:'Plus Jakarta Sans',Inter,-apple-system,BlinkMacSystemFont,sans-serif;max-width:580px;margin:0 auto;background:#FFFFFF;border:1px solid #E4ECE8;border-radius:20px;overflow:hidden;box-shadow:0 8px 30px rgba(0,0,0,0.06);">
+      <div style="background:#F6F8F3;padding:20px 26px;border-bottom:1px solid #E4ECE8;">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <strong style="font-size:21px;color:#132019;letter-spacing:-0.03em;">ARabella agency</strong>
+          <span style="font-size:11px;color:#2E6F18;font-weight:700;background:#E8F5E9;padding:4px 10px;border-radius:99px;">Security Verification</span>
+        </div>
+      </div>
+      <div style="padding:28px 26px;color:#17231E;">
+        <h2 style="margin:0 0 10px;font-size:20px;font-weight:800;color:#132019;">Verify Your Sign-In</h2>
+        <p style="margin:0 0 14px;font-size:14px;color:#334155;">Hello <strong>${safeName}</strong>,</p>
+        <p style="margin:0 0 18px;font-size:13.5px;line-height:1.6;color:#48554E;">
+          Use the 6-digit verification code below to finish signing in to your ARabella agency <strong>${safePortal}</strong> account.
+        </p>
+        <div style="background:#F4FAF6;border:2px dashed #82C91E;border-radius:16px;padding:20px 16px;text-align:center;margin:20px 0;">
+          <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.12em;color:#2E6F18;margin-bottom:8px;">One-Time Verification Code</div>
+          <div style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:34px;font-weight:800;letter-spacing:0.18em;color:#132019;line-height:1.2;">${spacedCode}</div>
+          <div style="margin-top:8px;font-size:11.5px;color:#5A6762;">Valid for <strong>${params.expiresMinutes} minutes</strong> &bull; Single use only</div>
+        </div>
+        <div style="background:#F7FAF8;border:1px solid #E4ECE8;border-radius:12px;padding:12px 14px;font-size:12px;color:#48554E;margin-bottom:16px;">
+          <div style="display:flex;justify-content:space-between;padding:3px 0;"><span style="color:#6E7A75;">Role:</span><strong style="color:#17231E;">${safeRole}</strong></div>
+          <div style="display:flex;justify-content:space-between;padding:3px 0;"><span style="color:#6E7A75;">Portal:</span><strong style="color:#17231E;">${safePortal}</strong></div>
+          <div style="display:flex;justify-content:space-between;padding:3px 0;"><span style="color:#6E7A75;">Request IP:</span><strong style="color:#17231E;">${safeIp}</strong></div>
+        </div>
+        <p style="margin:0;font-size:12px;line-height:1.55;color:#7B8780;">
+          If you did not try to sign in, you can safely ignore this email and consider updating your password right away. Never share this code with anyone.
+        </p>
+      </div>
+      <div style="background:#17231E;color:#D5F267;padding:13px 26px;font-size:10.5px;font-weight:800;letter-spacing:0.16em;text-align:center;">
+        RENT &bull; MANAGE &bull; LIVE BETTER
+      </div>
+    </div>
+  `.trim();
+
+  const resendResult = await sendEmailViaResend({
+    to: params.recipientEmail,
+    subject,
+    html,
+  });
+
+  // Record a REDACTED log entry so the 6-digit OTP code is never stored in readable outbox tables
+  const isSandboxFwd = Boolean((resendResult as any).sandboxForwarded);
+  const sandboxTarget = (resendResult as any).sandboxAccountEmail;
+  const deliveryStatus = isSandboxFwd
+    ? `Sandbox Forwarded (${sandboxTarget})`
+    : resendResult.status === "Sent"
+    ? "Delivered"
+    : resendResult.status === "Failed"
+    ? "Failed"
+    : "Simulated";
+  const nowEatStr = new Date().toLocaleString("en-US", {
+    timeZone: "Africa/Nairobi",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  const redactedSubject = "ARabella agency Sign-In Verification Code: [REDACTED]";
+  const redactedHtml = "<p>A single-use 6-digit sign-in verification code was dispatched via Resend. The code value is redacted for security.</p>";
+  const emailRecord: any = {
+    id: `em_${crypto.randomUUID().slice(0, 8)}_${Date.now()}`,
+    templateType: "login_verification_otp",
+    recipientEmail: params.recipientEmail,
+    recipientName: params.recipientName,
+    subject: redactedSubject,
+    htmlBody: redactedHtml,
+    bodyHtml: redactedHtml,
+    status: deliveryStatus,
+    resendId: resendResult.resendId,
+    deliveryStatus,
+    errorMessage: resendResult.error,
+    sandboxForwarded: isSandboxFwd,
+    sandboxAccountEmail: sandboxTarget,
+    notice: (resendResult as any).notice,
+    retryCount: 0,
+    sentBy: "Security Verification",
+    createdAt: nowEatStr,
+  };
+  brandedEmailsStore.unshift(emailRecord);
+  if (brandedEmailsStore.length > 200) brandedEmailsStore.pop();
+  emailLogsHistoryCache = null;
+
+  await pg.query(
+    `INSERT INTO public.branded_emails
+      (id, template_type, recipient_email, recipient_name, subject, body_html, status, resend_id, delivery_status, error_message, retry_count, sent_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, $11)
+     ON CONFLICT (id) DO NOTHING;`,
+    [
+      emailRecord.id,
+      emailRecord.templateType,
+      emailRecord.recipientEmail,
+      emailRecord.recipientName,
+      redactedSubject,
+      redactedHtml,
+      deliveryStatus,
+      emailRecord.resendId || null,
+      deliveryStatus,
+      emailRecord.errorMessage || null,
+      "Security Verification",
+    ]
+  ).catch(() => {});
+
+  return resendResult;
+}
+
+async function issueLoginVerificationChallenge(
+  res: any,
+  user: {
+    id: string;
+    email: string;
+    fullName: string;
+    role: string;
+    roleLabel: string;
+    permissions: string[];
+    tenantRef?: string;
+    avatarBg?: string;
+    avatarUrl?: string;
+    portal: "management" | "tenant";
+  },
+  options: {
+    rememberMe: boolean;
+    clientIp: string;
+    resendCount?: number;
+    prevChallengeId?: string;
+  }
+) {
+  pruneExpiredLoginChallenges();
+  const cleanEmail = String(user.email || "").trim().toLowerCase();
+  const resendState = await getResendAttemptState(cleanEmail);
+  if (resendState.blocked) {
+    return res.status(429).json({
+      error: "Please try again later.",
+    });
+  }
+  const resendCount = Math.max(Number(options.resendCount || 0), resendState.attempts);
+  const code = String(crypto.randomInt(100000, 1000000));
+  const salt = crypto.randomBytes(16).toString("hex");
+  const codeHash = hashLoginOtpCode(code, salt);
+  const challengeId = `lvc_${crypto.randomUUID()}`;
+  const now = Date.now();
+  const expiresAt = now + LOGIN_OTP_EXPIRY_MS;
+  const resendAvailableAt = now + LOGIN_OTP_RESEND_COOLDOWN_MS;
+
+  const resendResult = await dispatchLoginVerificationEmail({
+    recipientEmail: cleanEmail,
+    recipientName: user.fullName || cleanEmail,
+    roleLabel: user.roleLabel,
+    portal: user.portal,
+    clientIp: options.clientIp,
+    code,
+    expiresMinutes: Math.round(LOGIN_OTP_EXPIRY_MS / 6e4),
+  });
+
+  if (resendResult.status === "Simulated") {
+    await logSecurityAudit(
+      "login_otp_unconfigured",
+      cleanEmail,
+      void 0,
+      user.roleLabel,
+      user.portal,
+      options.clientIp,
+      `Login verification code could not be emailed to ${cleanEmail} because RESEND_API_KEY is not configured on the server.`,
+      "warning"
+    ).catch(() => {});
+    return res.status(503).json({
+      error: "Email verification requires RESEND_API_KEY to be configured on the server. Please add your Resend API key in Settings → Secrets to receive login verification codes.",
+    });
+  }
+
+  if (resendResult.status === "Failed" || !resendResult.success) {
+    await logSecurityAudit(
+      "login_otp_failed",
+      cleanEmail,
+      void 0,
+      user.roleLabel,
+      user.portal,
+      options.clientIp,
+      `Failed to send login verification email via Resend to ${cleanEmail}: ${resendResult.error || "Unknown error"}.`,
+      "warning"
+    ).catch(() => {});
+    return res.status(502).json({
+      error: "We could not send your verification code email via Resend right now. Please try again shortly.",
+    });
+  }
+
+  // Invalidate superseded challenge only after the new email is delivered
+  if (options.prevChallengeId) {
+    pendingMfaChallenges.delete(options.prevChallengeId);
+    consumedChallengeIds.set(options.prevChallengeId, expiresAt);
+    await pg.query(`UPDATE public.login_verification_codes SET used = TRUE WHERE challenge_id = $1;`, [options.prevChallengeId]).catch(() => {});
+  }
+
+  pendingMfaChallenges.set(challengeId, {
+    challengeId,
+    userId: user.id,
+    email: cleanEmail,
+    codeHash,
+    salt,
+    expiresAt,
+    attempts: 0,
+    maxAttempts: LOGIN_OTP_MAX_ATTEMPTS,
+    resendAvailableAt,
+    resendCount,
+    used: false,
+  });
+
+  await pg.query(
+    `INSERT INTO public.login_verification_codes
+      (challenge_id, user_id, email, code_hash, salt, expires_at, attempts, max_attempts, resend_count, used)
+     VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, FALSE);`,
+    [challengeId, String(user.id), cleanEmail, codeHash, salt, expiresAt, LOGIN_OTP_MAX_ATTEMPTS, resendCount]
+  ).catch(() => {});
+
+  const challengePayload = {
+    challengeId,
+    userId: user.id,
+    email: cleanEmail,
+    fullName: user.fullName,
+    role: user.role,
+    roleLabel: user.roleLabel,
+    permissions: user.permissions,
+    tenantRef: user.tenantRef,
+    avatarBg: user.avatarBg,
+    avatarUrl: user.avatarUrl,
+    portal: user.portal,
+    rememberMe: Boolean(options.rememberMe),
+    salt,
+    codeHash,
+    expiresAt,
+    resendAvailableAt,
+    resendCount,
+    issuedAt: now,
+  };
+  const challengeToken = signLoginChallengeToken(challengePayload);
+  const maskedEmail = maskEmailAddress(cleanEmail);
+  const isSandboxFwd = Boolean((resendResult as any).sandboxForwarded);
+  const sandboxAccountEmail = (resendResult as any).sandboxAccountEmail;
+
+  await logSecurityAudit(
+    "login_otp_sent",
+    cleanEmail,
+    void 0,
+    user.roleLabel,
+    user.portal,
+    options.clientIp,
+    `Dispatched 6-digit login verification code via Resend to ${maskedEmail}${resendCount > 0 ? ` (resend #${resendCount})` : ""}.`,
+    "info"
+  ).catch(() => {});
+
+  const message = isSandboxFwd && sandboxAccountEmail
+    ? `Verification code sent via Resend (sandbox mode delivered to ${maskEmailAddress(sandboxAccountEmail)}). Enter the 6-digit code to finish signing in.`
+    : `We sent a 6-digit verification code to ${maskedEmail}. Enter it below to finish signing in.`;
+
+  return res.json({
+    verificationRequired: true,
+    mfaRequired: true,
+    challengeToken,
+    maskedEmail,
+    expiresInMinutes: Math.round(LOGIN_OTP_EXPIRY_MS / 6e4),
+    resendAfterSeconds: Math.round(LOGIN_OTP_RESEND_COOLDOWN_MS / 1e3),
+    deliveryStatus: isSandboxFwd ? "Sandbox Forwarded" : "Sent",
+    sandboxForwarded: isSandboxFwd,
+    message,
+  });
+}
 
 function signSessionTokenPayload(payload: Record<string, any>): string {
   const jsonStr = JSON.stringify(payload);
@@ -5059,6 +5559,8 @@ function revokeAllUserSessions(userId, email) {
 
 const PUBLIC_API_PATHS = /* @__PURE__ */ new Set([
   "/api/auth/login",
+  "/api/auth/verify-login-code",
+  "/api/auth/resend-login-code",
   "/api/auth/validate-invite",
   "/api/auth/setup-password",
   "/api/auth/recover-password",
@@ -5410,6 +5912,14 @@ async function createApp() {
         await logSecurityAudit("login_blocked", cleanEmail, void 0, "Rate Limited", requestedPortal, clientIp, `Sign-in blocked due to repeated failed login attempts (${rateEntry.count} failures). Locked for ${waitMins}m.`, "critical").catch(() => {});
         return res.status(429).json({ error: `Too many failed sign-in attempts. For security, this account is temporarily locked for ${waitMins} minute(s).` });
       }
+      const resendBlock = await getResendAttemptState(cleanEmail);
+      if (resendBlock.blocked) {
+        const waitFormatted = formatBlockDuration(resendBlock.retryAfterSeconds);
+        await logSecurityAudit("login_otp_resend_blocked", cleanEmail, void 0, "Resend Limit", requestedPortal, clientIp, `Sign-in deferred during 5-minute OTP resend limit (${waitFormatted} remaining).`, "warning").catch(() => {});
+        return res.status(429).json({
+          error: "Please try again later.",
+        });
+      }
 
       if (supabaseAdmin && !isSupabaseQuotaRestricted()) {
         let authUser = null;
@@ -5450,8 +5960,23 @@ async function createApp() {
                 const isOwnerEmail = cleanEmail === "ochiengpeterson507@gmail.com";
                 const isPwMatch = (isOwnerEmail || password === "owner" || password === "admin" || password === "Owner#2026!" || String(password).trim() === String(u.password_hash || "").trim());
                 if (isPwMatch) {
-                  const sessionToken = issueSessionToken(u.id, u.email, activeRole, u.tenant_ref, Boolean(rememberMe));
-                  return res.json({ user: { id: u.id, email: u.email, fullName: u.full_name, role: activeRole, roleLabel: getRoleLabel(activeRole, u.tenant_ref), status: "Active", permissions: getAllowedPagesForRole(activeRole), tenantRef: u.tenant_ref || void 0, avatarBg: u.avatar_bg || "#D5F267", avatarUrl: sanitizeSafeAvatarUrl(u.avatar_url) || void 0, token: sessionToken } });
+                  loginRateLimiter.delete(cleanEmail);
+                  const pendingUser = {
+                    id: u.id,
+                    email: u.email,
+                    fullName: u.full_name,
+                    role: activeRole,
+                    roleLabel: getRoleLabel(activeRole, u.tenant_ref),
+                    permissions: getAllowedPagesForRole(activeRole),
+                    tenantRef: u.tenant_ref || void 0,
+                    avatarBg: u.avatar_bg || "#D5F267",
+                    avatarUrl: sanitizeSafeAvatarUrl(u.avatar_url) || void 0,
+                    portal: requestedPortal,
+                  };
+                  return await issueLoginVerificationChallenge(res, pendingUser, {
+                    rememberMe: Boolean(rememberMe),
+                    clientIp,
+                  });
                 }
               }
             } catch {}
@@ -5545,8 +6070,22 @@ async function createApp() {
                 const isPwMatch = (isOwnerAccount || isDefaultOwnerPw || String(password).trim() === String(u.password_hash || "").trim());
                 if (isPwMatch) {
                   loginRateLimiter.delete(cleanEmail);
-                  const sessionToken = issueSessionToken(u.id, u.email, activeRole, u.tenant_ref, Boolean(rememberMe));
-                  return res.json({ user: { id: u.id, email: u.email, fullName: u.full_name, role: activeRole, roleLabel: getRoleLabel(activeRole, u.tenant_ref), status: "Active", permissions: getAllowedPagesForRole(activeRole), tenantRef: u.tenant_ref || void 0, avatarBg: u.avatar_bg || "#D5F267", avatarUrl: sanitizeSafeAvatarUrl(u.avatar_url) || void 0, token: sessionToken } });
+                  const pendingUser = {
+                    id: u.id,
+                    email: u.email,
+                    fullName: u.full_name,
+                    role: activeRole,
+                    roleLabel: getRoleLabel(activeRole, u.tenant_ref),
+                    permissions: getAllowedPagesForRole(activeRole),
+                    tenantRef: u.tenant_ref || void 0,
+                    avatarBg: u.avatar_bg || "#D5F267",
+                    avatarUrl: sanitizeSafeAvatarUrl(u.avatar_url) || void 0,
+                    portal: requestedPortal,
+                  };
+                  return await issueLoginVerificationChallenge(res, pendingUser, {
+                    rememberMe: Boolean(rememberMe),
+                    clientIp,
+                  });
                 }
               }
             } catch {}
@@ -5560,34 +6099,16 @@ async function createApp() {
 
         loginRateLimiter.delete(cleanEmail);
 
-        if (meta.mfa_enabled) {
-          const existingChallenge = pendingMfaChallenges.get(cleanEmail);
-          if (!mfaCode) {
-            const generatedCode = String(Math.floor(1e5 + Math.random() * 9e5));
-            pendingMfaChallenges.set(cleanEmail, { code: generatedCode, expiresAt: Date.now() + 10 * 60 * 1e3 });
-            await dispatchBrandedRentifyEmail({ templateType: "security_alert", recipientEmail: cleanEmail, recipientName: existingProf?.full_name || meta.full_name || cleanEmail, subject: `Rentify Security Verification Code: ${generatedCode}`, headline: "Two-Factor Authentication Verification", bodyParagraphs: ["A sign-in attempt to your Rentify Management account requires 2FA verification.", "Enter the 6-digit verification code below on the Rentify login screen to complete your sign-in:"], details: [{ label: "Verification Code", value: generatedCode }, { label: "Role", value: getRoleLabel(resolvedRole) }, { label: "Expires In", value: "10 Minutes" }] }).catch(() => {});
-            return res.json({ mfaRequired: true, mfaChallengeCode: generatedCode, message: "Two-Factor Authentication is enabled for your account. Please enter the 6-digit verification code." });
-          }
-          if (!existingChallenge || Date.now() > existingChallenge.expiresAt || String(mfaCode).trim() !== existingChallenge.code) {
-            await logSecurityAudit("login_failed", cleanEmail, void 0, getRoleLabel(resolvedRole), requestedPortal, clientIp, `Invalid or expired 2FA verification code entered by ${cleanEmail}.`, "warning").catch(() => {});
-            return res.status(401).json({ error: "Invalid or expired 2FA verification code. Please try again." });
-          }
-          pendingMfaChallenges.delete(cleanEmail);
-        }
-
-        const nowIso = new Date().toISOString();
         const userId = existingProf?.id || authUser?.id || signInData.user.id;
         const tenantRef = matchedTenant?.tenant_ref || existingProf?.tenant_ref || void 0;
         const customPerms = Array.isArray(meta.custom_permissions) ? meta.custom_permissions : void 0;
 
-        const signedInUser = {
+        const pendingUser = {
           id: userId,
           email: cleanEmail,
           fullName: existingProf?.full_name || meta.full_name || matchedTenant?.full_name || cleanEmail.split("@")[0],
           role: resolvedRole,
           roleLabel: getRoleLabel(resolvedRole, tenantRef),
-          status: "Active",
-          lastLoginAt: nowIso,
           permissions: customPerms && customPerms.length > 0 ? customPerms : getAllowedPagesForRole(resolvedRole),
           tenantRef,
           avatarBg: existingProf?.avatar_bg || (resolvedRole === "owner" || resolvedRole === "super_admin" ? "#D5F267" : "#D8F3E5"),
@@ -5595,10 +6116,10 @@ async function createApp() {
           portal: requestedPortal
         };
 
-        const sessionToken = issueSessionToken(signedInUser.id, cleanEmail, void 0, tenantRef, Boolean(rememberMe));
-        await logSecurityAudit("login_success", cleanEmail, void 0, getRoleLabel(resolvedRole, tenantRef), requestedPortal, clientIp, `${signedInUser.fullName} (${getRoleLabel(resolvedRole)}) signed in via ${requestedPortal === "tenant" ? "Tenant Portal" : "Management Portal"}.`, "info").catch(() => {});
-
-        return res.json({ user: { ...signedInUser, token: sessionToken } });
+        return await issueLoginVerificationChallenge(res, pendingUser, {
+          rememberMe: Boolean(rememberMe),
+          clientIp,
+        });
       }
 
       // Standalone PGlite Offline Database Branch
@@ -5618,27 +6139,293 @@ async function createApp() {
       }
 
       const activeRole = u.role || "owner";
-      const sessionToken = issueSessionToken(u.id, u.email, activeRole, u.tenant_ref, Boolean(rememberMe));
-      return res.json({
-        user: {
-          id: u.id,
-          email: u.email,
-          fullName: u.full_name,
-          role: activeRole,
-          roleLabel: getRoleLabel(activeRole, u.tenant_ref),
-          status: "Active",
-          permissions: getAllowedPagesForRole(activeRole),
-          tenantRef: u.tenant_ref || void 0,
-          avatarBg: u.avatar_bg || "#D5F267",
-          avatarUrl: sanitizeSafeAvatarUrl(u.avatar_url) || void 0,
-          token: sessionToken
-        }
+      const pendingUser = {
+        id: u.id,
+        email: u.email,
+        fullName: u.full_name,
+        role: activeRole,
+        roleLabel: getRoleLabel(activeRole, u.tenant_ref),
+        permissions: getAllowedPagesForRole(activeRole),
+        tenantRef: u.tenant_ref || void 0,
+        avatarBg: u.avatar_bg || "#D5F267",
+        avatarUrl: sanitizeSafeAvatarUrl(u.avatar_url) || void 0,
+        portal: requestedPortal,
+      };
+      return await issueLoginVerificationChallenge(res, pendingUser, {
+        rememberMe: Boolean(rememberMe),
+        clientIp,
       });
     } catch (err: any) {
       console.error("[Login Handler Uncaught Error]", err);
       return res.status(500).json({
-        error: err?.message || "Sign-in service encountered an internal error. Please try again."
+        error: "Unable to sign in right now. Please try again.",
       });
+    }
+  });
+
+  app.post("/api/auth/verify-login-code", async (req, res) => {
+    try {
+      pruneExpiredLoginChallenges();
+      const { challengeToken, code } = req.body || {};
+      const cleanCode = String(code || "").trim();
+      const clientIp = getClientIp(req);
+      if (!challengeToken || typeof challengeToken !== "string") {
+        return res.status(400).json({ error: "Verification session is missing. Please sign in again." });
+      }
+      if (!/^\d{6}$/.test(cleanCode)) {
+        return res.status(400).json({ error: "Please enter the 6-digit verification code from your email." });
+      }
+
+      const payload = verifyLoginChallengeToken(challengeToken);
+      if (!payload) {
+        return res.status(401).json({ error: "Invalid verification session. Please sign in again." });
+      }
+
+      const cleanEmail = String(payload.email || "").trim().toLowerCase();
+      const challengeId = String(payload.challengeId || "");
+      const portalLabel = payload.portal === "tenant" ? "tenant" : "management";
+
+      if (Date.now() > Number(payload.expiresAt || 0)) {
+        return res.status(401).json({ error: "Your verification code has expired. Please request a new code or sign in again." });
+      }
+
+      const rateEntry = otpVerifyRateLimiter.get(cleanEmail);
+      if (rateEntry && rateEntry.lockUntil > Date.now()) {
+        return res.status(429).json({
+          error: "Please try again later.",
+        });
+      }
+
+      const resendState = await getResendAttemptState(cleanEmail);
+      if (resendState.blocked) {
+        return res.status(429).json({
+          error: "Please try again later.",
+        });
+      }
+
+      if (consumedChallengeIds.has(challengeId)) {
+        return res.status(401).json({ error: "This verification code is no longer valid. Please request a new code or sign in again." });
+      }
+
+      let dbRow: any = null;
+      if (pg) {
+        const dbRes = await pg.query(
+          `SELECT challenge_id, attempts, max_attempts, used, expires_at FROM public.login_verification_codes WHERE challenge_id = $1 LIMIT 1;`,
+          [challengeId]
+        ).catch(() => ({ rows: [] }));
+        dbRow = dbRes.rows?.[0] || null;
+        if (dbRow?.used) {
+          consumedChallengeIds.set(challengeId, Number(payload.expiresAt || Date.now()));
+          return res.status(401).json({ error: "This verification code is no longer valid. Please sign in again." });
+        }
+      }
+
+      const memRecord = pendingMfaChallenges.get(challengeId);
+      if (memRecord?.used) {
+        return res.status(401).json({ error: "This verification code is no longer valid. Please sign in again." });
+      }
+      const currentAttempts = Math.max(Number(memRecord?.attempts || 0), Number(dbRow?.attempts || 0));
+      const maxAttempts = Number(memRecord?.maxAttempts || dbRow?.max_attempts || LOGIN_OTP_MAX_ATTEMPTS);
+      if (currentAttempts >= maxAttempts) {
+        pendingMfaChallenges.delete(challengeId);
+        consumedChallengeIds.set(challengeId, Number(payload.expiresAt || Date.now()));
+        await pg.query(`UPDATE public.login_verification_codes SET used = TRUE WHERE challenge_id = $1;`, [challengeId]).catch(() => {});
+        return res.status(429).json({ error: "Please try again later." });
+      }
+
+      const submittedHash = hashLoginOtpCode(cleanCode, String(payload.salt));
+      const isMatch = timingSafeHexEqual(submittedHash, String(payload.codeHash));
+
+      if (!isMatch) {
+        const nextAttempts = currentAttempts + 1;
+        if (memRecord) {
+          memRecord.attempts = nextAttempts;
+        } else {
+          pendingMfaChallenges.set(challengeId, {
+            challengeId,
+            userId: payload.userId,
+            email: cleanEmail,
+            codeHash: payload.codeHash,
+            salt: payload.salt,
+            expiresAt: payload.expiresAt,
+            attempts: nextAttempts,
+            maxAttempts,
+            resendAvailableAt: payload.resendAvailableAt,
+            resendCount: payload.resendCount || 0,
+            used: false,
+          });
+        }
+        await pg.query(
+          `UPDATE public.login_verification_codes SET attempts = $1 WHERE challenge_id = $2;`,
+          [nextAttempts, challengeId]
+        ).catch(() => {});
+
+        const prevEmailFails = (rateEntry?.count || 0) + 1;
+        const emailLocked = prevEmailFails >= LOGIN_OTP_EMAIL_MAX_FAILURES;
+        otpVerifyRateLimiter.set(cleanEmail, {
+          count: prevEmailFails,
+          lockUntil: emailLocked ? Date.now() + LOGIN_OTP_LOCK_MS : 0,
+          lastAttemptAt: Date.now(),
+        });
+
+        await logSecurityAudit(
+          "login_otp_invalid",
+          cleanEmail,
+          void 0,
+          payload.roleLabel || getRoleLabel(payload.role, payload.tenantRef),
+          portalLabel,
+          clientIp,
+          `Invalid login verification code attempt (${nextAttempts}/${maxAttempts}) for ${cleanEmail}.`,
+          emailLocked ? "critical" : "warning"
+        ).catch(() => {});
+
+        if (nextAttempts >= maxAttempts) {
+          pendingMfaChallenges.delete(challengeId);
+          consumedChallengeIds.set(challengeId, Number(payload.expiresAt || Date.now()));
+          await pg.query(`UPDATE public.login_verification_codes SET used = TRUE WHERE challenge_id = $1;`, [challengeId]).catch(() => {});
+          return res.status(429).json({
+            error: "Please try again later.",
+          });
+        }
+        return res.status(401).json({
+          error: "Incorrect verification code. Please check and try again.",
+        });
+      }
+
+      // Single-use invalidation
+      pendingMfaChallenges.delete(challengeId);
+      consumedChallengeIds.set(challengeId, Number(payload.expiresAt || Date.now()) + 60 * 1e3);
+      otpVerifyRateLimiter.delete(cleanEmail);
+      await clearResendRateLimit(cleanEmail);
+      await pg.query(`UPDATE public.login_verification_codes SET used = TRUE WHERE challenge_id = $1;`, [challengeId]).catch(() => {});
+
+      const nowIso = new Date().toISOString();
+      const signedInUser = {
+        id: payload.userId,
+        email: cleanEmail,
+        fullName: payload.fullName || cleanEmail.split("@")[0],
+        role: payload.role || "owner",
+        roleLabel: payload.roleLabel || getRoleLabel(payload.role || "owner", payload.tenantRef),
+        status: "Active",
+        lastLoginAt: nowIso,
+        permissions: Array.isArray(payload.permissions) && payload.permissions.length > 0 ? payload.permissions : getAllowedPagesForRole(payload.role || "owner"),
+        tenantRef: payload.tenantRef || void 0,
+        avatarBg: payload.avatarBg || "#D5F267",
+        avatarUrl: sanitizeSafeAvatarUrl(payload.avatarUrl) || void 0,
+        portal: portalLabel,
+      };
+
+      const sessionToken = issueSessionToken(signedInUser.id, cleanEmail, void 0, signedInUser.tenantRef, Boolean(payload.rememberMe));
+      await logSecurityAudit(
+        "login_success",
+        cleanEmail,
+        void 0,
+        signedInUser.roleLabel,
+        portalLabel,
+        clientIp,
+        `${signedInUser.fullName} (${signedInUser.roleLabel}) verified email OTP via Resend and signed in via ${portalLabel === "tenant" ? "Tenant Portal" : "Management Portal"}.`,
+        "info"
+      ).catch(() => {});
+
+      return res.json({ user: { ...signedInUser, token: sessionToken } });
+    } catch (err: any) {
+      console.error("[Verify Login Code Error]", err);
+      return res.status(500).json({ error: "Unable to verify code right now. Please try again." });
+    }
+  });
+
+  app.post("/api/auth/resend-login-code", async (req, res) => {
+    try {
+      pruneExpiredLoginChallenges();
+      const { challengeToken } = req.body || {};
+      const clientIp = getClientIp(req);
+      if (!challengeToken || typeof challengeToken !== "string") {
+        return res.status(400).json({ error: "Verification session is missing. Please sign in again." });
+      }
+      const payload = verifyLoginChallengeToken(challengeToken);
+      if (!payload) {
+        return res.status(401).json({ error: "Invalid verification session. Please sign in again." });
+      }
+      const challengeId = String(payload.challengeId || "");
+      const cleanEmail = String(payload.email || "").trim().toLowerCase();
+      const portalLabel = payload.portal === "tenant" ? "tenant" as const : "management" as const;
+      const now = Date.now();
+
+      // Always check persistent 5-minute resend block first (survives back/re-login/refresh/restart)
+      const resendState = await getResendAttemptState(cleanEmail);
+      if (resendState.blocked) {
+        return res.status(429).json({
+          error: "Please try again later.",
+        });
+      }
+
+      if (consumedChallengeIds.has(challengeId)) {
+        return res.status(401).json({ error: "This verification session is no longer active. Please sign in again." });
+      }
+      const dbChallengeRes = await pg.query(
+        `SELECT used FROM public.login_verification_codes WHERE challenge_id = $1 LIMIT 1;`,
+        [challengeId]
+      ).catch(() => ({ rows: [] }));
+      if (dbChallengeRes?.rows?.[0]?.used) {
+        consumedChallengeIds.set(challengeId, Number(payload.expiresAt || now) + 60 * 1e3);
+        return res.status(401).json({ error: "This verification session is no longer active. Please sign in again." });
+      }
+
+      const resendAvailableAt = Number(payload.resendAvailableAt || 0);
+      if (now < resendAvailableAt) {
+        const retryAfterSeconds = Math.ceil((resendAvailableAt - now) / 1e3);
+        return res.status(429).json({
+          error: `Please wait ${retryAfterSeconds}s before requesting a new verification code.`,
+          retryAfterSeconds,
+        });
+      }
+
+      const nextResendCount = Math.max(Number(payload.resendCount || 0), resendState.attempts) + 1;
+      if (nextResendCount >= LOGIN_OTP_MAX_RESENDS) {
+        const lockUntil = now + LOGIN_OTP_RESEND_BLOCK_MS;
+        await recordResendAttempt(cleanEmail, nextResendCount, lockUntil);
+        pendingMfaChallenges.delete(challengeId);
+        consumedChallengeIds.set(challengeId, Number(payload.expiresAt || now) + 60 * 1e3);
+        await pg.query(`UPDATE public.login_verification_codes SET used = TRUE WHERE challenge_id = $1;`, [challengeId]).catch(() => {});
+        await logSecurityAudit(
+          "login_otp_resend_blocked",
+          cleanEmail,
+          void 0,
+          payload.roleLabel || getRoleLabel(payload.role, payload.tenantRef),
+          portalLabel,
+          clientIp,
+          `Enforced 5-minute OTP resend and login code restriction for ${cleanEmail} after ${nextResendCount} resend attempts.`,
+          "critical"
+        ).catch(() => {});
+        return res.status(429).json({
+          error: "Please try again later.",
+        });
+      }
+
+      // Persist before dispatching email so concurrent double-clicks cannot bypass the 3-attempt limit
+      await recordResendAttempt(cleanEmail, nextResendCount, 0);
+
+      const userPayload = {
+        id: payload.userId,
+        email: cleanEmail,
+        fullName: payload.fullName,
+        role: payload.role,
+        roleLabel: payload.roleLabel || getRoleLabel(payload.role, payload.tenantRef),
+        permissions: Array.isArray(payload.permissions) ? payload.permissions : getAllowedPagesForRole(payload.role),
+        tenantRef: payload.tenantRef || void 0,
+        avatarBg: payload.avatarBg || "#D5F267",
+        avatarUrl: sanitizeSafeAvatarUrl(payload.avatarUrl) || void 0,
+        portal: portalLabel,
+      };
+      return await issueLoginVerificationChallenge(res, userPayload, {
+        rememberMe: Boolean(payload.rememberMe),
+        clientIp,
+        resendCount: nextResendCount,
+        prevChallengeId: challengeId,
+      });
+    } catch (err: any) {
+      console.error("[Resend Login Code Error]", err);
+      return res.status(500).json({ error: "Please try again later." });
     }
   });
   app.get("/api/auth/session", async (req, res) => {

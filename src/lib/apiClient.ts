@@ -2192,6 +2192,8 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
   if (!response.ok) {
     const isPublicAuthAction =
       path === '/api/auth/login' ||
+      path === '/api/auth/verify-login-code' ||
+      path === '/api/auth/resend-login-code' ||
       path === '/api/auth/setup-password' ||
       path === '/api/auth/recover-password' ||
       path.startsWith('/api/auth/validate-invite');
@@ -2229,7 +2231,7 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
       });
     }
 
-    throw createDiagnosticError({
+    const apiErr: any = createDiagnosticError({
       failedRequest: `${method} ${path}`,
       statusCode: response.status,
       endpoint: path,
@@ -2242,6 +2244,10 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
           ? 'Authentication'
           : 'Database Access',
     });
+    if (typeof payload.retryAfterSeconds === 'number') {
+      apiErr.retryAfterSeconds = payload.retryAfterSeconds;
+    }
+    throw apiErr;
   }
   return payload as T;
 }
@@ -2380,139 +2386,34 @@ export const rentalApi = {
     }
   ): Promise<{
     user?: UserSession;
+    verificationRequired?: boolean;
     mfaRequired?: boolean;
-    mfaChallengeCode?: string;
+    challengeToken?: string;
+    maskedEmail?: string;
+    expiresInMinutes?: number;
+    resendAfterSeconds?: number;
+    retryAfterSeconds?: number;
+    deliveryStatus?: string;
+    sandboxForwarded?: boolean;
     message?: string;
   }> => {
     const cleanEmail = String(email || '')
       .trim()
       .toLowerCase();
 
-    if (isSupabaseConfigured && supabase) {
-      const authEndpoint = getSanitizedSupabaseEndpoint(
-        '/auth/v1/token?grant_type=password'
-      );
-
-      const { data: signInData, error: signInErr } =
-        await supabase.auth.signInWithPassword({
-          email: cleanEmail,
-          password: String(password),
-        });
-
-      if (signInErr || !signInData?.user) {
-        try {
-          const backendLogin = await apiRequest<{
-            user?: UserSession;
-            mfaRequired?: boolean;
-            mfaChallengeCode?: string;
-            message?: string;
-          }>('/api/auth/login', {
-            method: 'POST',
-            body: JSON.stringify({
-              email: cleanEmail,
-              password,
-              role,
-              portal: options?.portal,
-              rememberMe: options?.rememberMe,
-              mfaCode: options?.mfaCode,
-            }),
-          });
-          if (backendLogin?.user) {
-            await supabase.auth
-              .signInWithPassword({
-                email: cleanEmail,
-                password: String(password),
-              })
-              .catch(() => {});
-          }
-          return backendLogin;
-        } catch {
-          // Fall through to throw Supabase diagnostic error
-        }
-
-        const statusCode = (signInErr as any)?.status || 400;
-        const rawErrMsg =
-          signInErr?.message || 'Invalid login credentials returned by Supabase Auth.';
-
-        const is404 =
-          statusCode === 404 ||
-          rawErrMsg.includes('404') ||
-          rawErrMsg.toLowerCase().includes('not found');
-
-        throw createDiagnosticError({
-          failedRequest: 'POST Supabase Auth (supabase.auth.signInWithPassword)',
-          statusCode,
-          endpoint: authEndpoint,
-          supabaseError: rawErrMsg,
-          category: is404 ? 'Environment Variables' : 'Authentication',
-          hint: is404
-            ? 'Supabase Auth endpoint returned 404. Verify that VITE_SUPABASE_URL is set to https://<project-ref>.supabase.co with no extra path segments.'
-            : 'Verify that the user email and password exist in Supabase Authentication -> Users and Email confirmation is completed.',
-        });
-      }
-
-      const accessToken =
-        signInData.session?.access_token || signInData.user.id;
-      const userSession = await resolveSupabaseUserSession(
-        signInData.user,
-        accessToken,
-        {
-          roleOverride: role,
-          portal: options?.portal,
-        }
-      );
-
-      if (
-        userSession.status === 'Suspended' ||
-        userSession.status === 'Deactivated'
-      ) {
-        await supabase.auth.signOut().catch(() => {});
-        throw createDiagnosticError({
-          failedRequest: 'POST Supabase Auth Login (Account Status Check)',
-          statusCode: 403,
-          endpoint: getSanitizedSupabaseEndpoint('/rest/v1/profiles'),
-          supabaseError: `Sign-In Blocked: Your account (${cleanEmail}) is currently ${userSession.status}.`,
-          category: 'Authentication',
-        });
-      }
-
-      const nowIso = new Date().toISOString();
-      await supabase
-        .from('profiles')
-        .update({ last_login_at: nowIso, updated_at: nowIso })
-        .eq('id', userSession.id)
-        .then(
-          () => {},
-          () => {}
-        );
-
-      await supabase
-        .from('security_audit_logs')
-        .insert({
-          event_type: 'login_success',
-          actor_email: cleanEmail,
-          role_label: userSession.roleLabel,
-          portal: options?.portal || 'management',
-          description: `${userSession.fullName} (${userSession.roleLabel}) signed in via Supabase Auth.`,
-          severity: 'info',
-        })
-        .then(
-          () => {},
-          () => {}
-        );
-
-      return {
-        user: {
-          ...userSession,
-          lastLoginAt: nowIso,
-        },
-      };
-    }
-
+    // Always verify credentials on the server so Resend email verification OTP
+    // is enforced before any session token is issued (including when Supabase is configured).
     return await apiRequest<{
       user?: UserSession;
+      verificationRequired?: boolean;
       mfaRequired?: boolean;
-      mfaChallengeCode?: string;
+      challengeToken?: string;
+      maskedEmail?: string;
+      expiresInMinutes?: number;
+      resendAfterSeconds?: number;
+      retryAfterSeconds?: number;
+      deliveryStatus?: string;
+      sandboxForwarded?: boolean;
       message?: string;
     }>('/api/auth/login', {
       method: 'POST',
@@ -2524,6 +2425,62 @@ export const rentalApi = {
         rememberMe: options?.rememberMe,
         mfaCode: options?.mfaCode,
       }),
+    });
+  },
+
+  verifyLoginCode: async (data: {
+    challengeToken: string;
+    code: string;
+    email?: string;
+    password?: string;
+  }): Promise<{ user: UserSession }> => {
+    const verified = await apiRequest<{ user: UserSession }>(
+      '/api/auth/verify-login-code',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          challengeToken: data.challengeToken,
+          code: String(data.code || '').trim(),
+        }),
+      }
+    );
+
+    // Only establish the Supabase browser session AFTER the server confirms the email OTP code
+    if (
+      verified?.user &&
+      isSupabaseConfigured &&
+      supabase &&
+      data.email &&
+      data.password
+    ) {
+      await supabase.auth
+        .signInWithPassword({
+          email: String(data.email).trim().toLowerCase(),
+          password: String(data.password),
+        })
+        .catch(() => {});
+    }
+
+    return verified;
+  },
+
+  resendLoginCode: async (
+    challengeToken: string
+  ): Promise<{
+    verificationRequired?: boolean;
+    mfaRequired?: boolean;
+    challengeToken: string;
+    maskedEmail?: string;
+    expiresInMinutes?: number;
+    resendAfterSeconds?: number;
+    retryAfterSeconds?: number;
+    deliveryStatus?: string;
+    sandboxForwarded?: boolean;
+    message?: string;
+  }> => {
+    return await apiRequest('/api/auth/resend-login-code', {
+      method: 'POST',
+      body: JSON.stringify({ challengeToken }),
     });
   },
 

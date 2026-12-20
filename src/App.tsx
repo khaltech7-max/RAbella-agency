@@ -679,7 +679,7 @@ export default function App() {
       rememberMe: options?.rememberMe,
       mfaCode: options?.mfaCode,
     });
-    if (res.mfaRequired) {
+    if (res.verificationRequired || res.mfaRequired) {
       return res;
     }
     if (res.user) {
@@ -687,6 +687,29 @@ export default function App() {
       await refreshDatabaseState();
     }
     return res;
+  };
+
+  const handleVerifyLoginCode = async (data: {
+    challengeToken: string;
+    code: string;
+    email?: string;
+    password?: string;
+    rememberMe?: boolean;
+  }) => {
+    const res = await rentalApi.verifyLoginCode({
+      challengeToken: data.challengeToken,
+      code: data.code,
+      email: data.email,
+      password: data.password,
+    });
+    if (res?.user) {
+      applyAuthenticatedUser(res.user, data.rememberMe);
+      await refreshDatabaseState();
+    }
+  };
+
+  const handleResendLoginCode = async (challengeToken: string) => {
+    return await rentalApi.resendLoginCode(challengeToken);
   };
 
   const handleSignup = async (
@@ -843,6 +866,8 @@ export default function App() {
         initialView={publicView}
         redirectMessage={redirectNotice}
         onLogin={handleLogin}
+        onVerifyLoginCode={handleVerifyLoginCode}
+        onResendLoginCode={handleResendLoginCode}
         onSetupPassword={handleSetupPassword}
         onRecoverPassword={handleRecoverPassword}
       />
