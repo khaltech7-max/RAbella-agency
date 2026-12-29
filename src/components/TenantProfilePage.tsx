@@ -832,7 +832,7 @@ export const TenantProfilePage: React.FC<TenantProfilePageProps> = ({
     setVacateExpenseCategory('Maintenance and Repairs');
     setVacateExpenseTitle('');
     setVacateDepositStatus(
-      t.tenancyStatus === 'Vacated' && t.depositStatus && t.depositStatus !== 'Held'
+      t.tenancyStatus === 'Vacated' && t.depositStatus
         ? (t.depositStatus as any)
         : held > 0
         ? 'Returned'

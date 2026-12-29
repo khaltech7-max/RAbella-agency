@@ -1302,11 +1302,8 @@ async function fetchBootstrapFromSupabase(): Promise<BootstrapPayload> {
     const settlementDepStatus = embeddedSettlement?.depositStatus
       ? String(embeddedSettlement.depositStatus).trim()
       : '';
-    const resolvedDepositStatus = ((isVacated &&
-    settlementDepStatus &&
-    (!rawTenantDepStatus || rawTenantDepStatus === 'Held')
-      ? settlementDepStatus
-      : rawTenantDepStatus || settlementDepStatus) ||
+    const resolvedDepositStatus = (
+      (settlementDepStatus || rawTenantDepStatus) ||
       (isVacated
         ? Number(embeddedSettlement?.depositReturnedAmount || 0) > 0
           ? Number(embeddedSettlement?.depositDeductionAmount || 0) > 0
@@ -1315,7 +1312,8 @@ async function fetchBootstrapFromSupabase(): Promise<BootstrapPayload> {
           : 'Forfeited'
         : securityDepositNum > 0
         ? 'Held'
-        : 'Not Paid')) as TenantProfile['depositStatus'];
+        : 'Not Paid')
+    ) as TenantProfile['depositStatus'];
 
     return {
       id: t.id,
@@ -1333,24 +1331,24 @@ async function fetchBootstrapFromSupabase(): Promise<BootstrapPayload> {
       onTimeStreak: isVacated ? 'Vacated' : (t.on_time_streak || 'Active Lease'),
       securityDeposit: securityDepositNum,
       tenancyStatus: isVacated ? 'Vacated' : 'Active',
-      vacatedAt: t.vacated_at || embeddedSettlement?.vacatedAt || undefined,
+      vacatedAt: embeddedSettlement?.vacatedAt || t.vacated_at || undefined,
       depositStatus: resolvedDepositStatus,
       depositReturnedAmount: Number(
-        t.deposit_returned_amount ??
-          embeddedSettlement?.depositReturnedAmount ??
+        embeddedSettlement?.depositReturnedAmount ??
+          t.deposit_returned_amount ??
           0
       ),
       depositDeductionAmount: Number(
-        t.deposit_deduction_amount ??
-          embeddedSettlement?.depositDeductionAmount ??
+        embeddedSettlement?.depositDeductionAmount ??
+          t.deposit_deduction_amount ??
           0
       ),
       depositDamageNotes:
-        t.deposit_damage_notes ?? embeddedSettlement?.depositDamageNotes ?? '',
+        embeddedSettlement?.depositDamageNotes ?? t.deposit_damage_notes ?? '',
       depositSettledAt:
-        t.deposit_settled_at || embeddedSettlement?.depositSettledAt || undefined,
+        embeddedSettlement?.depositSettledAt || t.deposit_settled_at || undefined,
       depositSettledBy:
-        t.deposit_settled_by || embeddedSettlement?.depositSettledBy || undefined,
+        embeddedSettlement?.depositSettledBy || t.deposit_settled_by || undefined,
       vehicleInfo: t.vehicle_info || 'None',
       leaseId: lease.lease_code || `LS-${t.tenant_ref}`,
       leaseCreatedDate: lease.created_at
@@ -4756,6 +4754,7 @@ export const rentalApi = {
         vehicle_info: data.vehicleInfo || 'Registered Resident Vehicle',
         avatar_bg: '#D8F3E5',
       };
+      let depositColFallbackUsed = false;
       let tenantInsertRes = await supabase
         .from('tenants')
         .insert({
@@ -4766,6 +4765,7 @@ export const rentalApi = {
         .select('*')
         .single();
       if (tenantInsertRes.error) {
+        depositColFallbackUsed = true;
         tenantInsertRes = await supabase
           .from('tenants')
           .insert(baseTenantPayload)
@@ -4823,6 +4823,11 @@ export const rentalApi = {
           ? 'Overdue'
           : 'Pending';
 
+      const baseCleanNotes =
+        data.leaseNotes || 'Standard residential lease agreement.';
+      const persistedLeaseNotes = depositColFallbackUsed
+        ? `${baseCleanNotes} [DEPOSIT_SETTLEMENT:${JSON.stringify({ depositStatus: resolvedDepositStatus })}]`
+        : baseCleanNotes;
       const baseLeaseInsert = {
         lease_code: leaseCode,
         tenant_id: newTenant.id,
@@ -4839,8 +4844,7 @@ export const rentalApi = {
         lease_duration: data.leaseDuration || '12 Months',
         lease_start: startStr,
         lease_end: endStr,
-        lease_notes:
-          data.leaseNotes || 'Standard residential lease agreement.',
+        lease_notes: persistedLeaseNotes,
         perks: ['Resident portal access', 'Assigned unit mailbox'],
         payment_method: 'M-Pesa / Bank Transfer',
         is_active: true,
@@ -5137,11 +5141,35 @@ export const rentalApi = {
         method: 'PUT',
         body: JSON.stringify(data),
       });
-    } catch (backendErr) {
-      if (!isSupabaseConfigured || !supabase) throw backendErr;
+    } catch (backendErr: any) {
+      if (
+        backendErr?.statusCode === 400 ||
+        backendErr?.statusCode === 401 ||
+        backendErr?.statusCode === 403 ||
+        !isSupabaseConfigured ||
+        !supabase
+      ) {
+        throw backendErr;
+      }
     }
 
     if (isSupabaseConfigured && supabase) {
+      const { data: targetRow } = await supabase
+        .from('tenants')
+        .select('*')
+        .or(`id.eq.${id},tenant_ref.eq.${id}`)
+        .maybeSingle();
+
+      const { data: existingLease } = targetRow
+        ? await supabase
+            .from('leases')
+            .select('*')
+            .or(`tenant_id.eq.${targetRow.id},tenant_ref.eq.${targetRow.tenant_ref}`)
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle()
+        : { data: null };
+
       const patch: Record<string, any> = {};
       if (data.name !== undefined) patch.full_name = String(data.name).trim();
       if (data.phone !== undefined) patch.phone = String(data.phone).trim();
@@ -5150,11 +5178,32 @@ export const rentalApi = {
       if (data.gender !== undefined) patch.gender = data.gender;
       if (data.nationality !== undefined) patch.nationality = data.nationality;
       if (data.idNumber !== undefined) patch.id_number = data.idNumber;
+      const nextDepositVal =
+        data.securityDeposit !== undefined
+          ? Math.max(0, Number(data.securityDeposit) || 0)
+          : Number(targetRow?.security_deposit || 0);
       if (data.securityDeposit !== undefined) {
-        patch.security_deposit = Math.max(0, Number(data.securityDeposit) || 0);
+        patch.security_deposit = nextDepositVal;
       }
-      if (data.depositStatus !== undefined) {
-        patch.deposit_status = data.depositStatus;
+      const validDepositStatuses = ['Held', 'Not Paid', 'Returned', 'Partially Returned', 'Forfeited'];
+      let resolvedDepositStatus: string | undefined;
+      if (data.depositStatus !== undefined && validDepositStatuses.includes(String(data.depositStatus))) {
+        resolvedDepositStatus = String(data.depositStatus);
+        patch.deposit_status = resolvedDepositStatus;
+        if (resolvedDepositStatus === 'Held' || resolvedDepositStatus === 'Not Paid' || resolvedDepositStatus === 'Forfeited') {
+          patch.deposit_returned_amount = 0;
+        } else if (resolvedDepositStatus === 'Returned') {
+          patch.deposit_returned_amount = Math.max(
+            0,
+            nextDepositVal - Number(targetRow?.deposit_deduction_amount || 0)
+          );
+        }
+      } else if (data.securityDeposit !== undefined) {
+        const curSt = String(targetRow?.deposit_status || '').trim();
+        if (!curSt || curSt === 'Held' || curSt === 'Not Paid') {
+          resolvedDepositStatus = nextDepositVal > 0 ? 'Held' : 'Not Paid';
+          patch.deposit_status = resolvedDepositStatus;
+        }
       }
       if (data.vehicleInfo !== undefined) patch.vehicle_info = data.vehicleInfo;
       if (data.propertyId !== undefined) patch.property_id = data.propertyId;
@@ -5189,9 +5238,39 @@ export const rentalApi = {
       if (data.monthlyRent !== undefined) leasePatch.monthly_rent = Number(data.monthlyRent);
       if (data.leaseDuration !== undefined) leasePatch.lease_duration = data.leaseDuration;
       if (data.occupants !== undefined) leasePatch.occupants = data.occupants;
-      if (data.leaseNotes !== undefined) leasePatch.lease_notes = data.leaseNotes;
       if (data.leaseEnd !== undefined) leasePatch.lease_end = data.leaseEnd;
       if (data.paymentMethod !== undefined) leasePatch.payment_method = data.paymentMethod;
+
+      if (resolvedDepositStatus !== undefined || data.leaseNotes !== undefined) {
+        const rawNotes = String(existingLease?.lease_notes || 'Standard residential lease agreement.');
+        const prefix = '[DEPOSIT_SETTLEMENT:';
+        const mIdx = rawNotes.indexOf(prefix);
+        let existingMeta: Record<string, any> = {};
+        let cleanNotes = rawNotes;
+        if (mIdx !== -1) {
+          const mEnd = rawNotes.indexOf(']', mIdx);
+          if (mEnd !== -1) {
+            try {
+              existingMeta = JSON.parse(rawNotes.slice(mIdx + prefix.length, mEnd)) || {};
+            } catch {}
+            cleanNotes = (rawNotes.slice(0, mIdx) + rawNotes.slice(mEnd + 1)).trim();
+          }
+        }
+        const finalClean =
+          (data.leaseNotes !== undefined ? String(data.leaseNotes).trim() : cleanNotes) ||
+          'Standard residential lease agreement.';
+        const mergedMeta = {
+          ...existingMeta,
+          ...(resolvedDepositStatus !== undefined ? { depositStatus: resolvedDepositStatus } : {}),
+          ...(patch.deposit_returned_amount !== undefined
+            ? { depositReturnedAmount: patch.deposit_returned_amount }
+            : {}),
+        };
+        leasePatch.lease_notes =
+          Object.keys(mergedMeta).length > 0
+            ? `${finalClean} ${prefix}${JSON.stringify(mergedMeta)}]`
+            : finalClean;
+      }
 
       if (Object.keys(patch).length > 0) {
         const { error: supaUpdErr } = await supabase
@@ -5201,6 +5280,7 @@ export const rentalApi = {
         if (supaUpdErr) {
           const fallbackPatch = { ...patch };
           delete fallbackPatch.deposit_status;
+          delete fallbackPatch.deposit_returned_amount;
           delete fallbackPatch.billing_anniversary_day;
           delete fallbackPatch.next_billing_date;
           if (Object.keys(fallbackPatch).length > 0) {
@@ -5209,24 +5289,46 @@ export const rentalApi = {
               .update(fallbackPatch)
               .or(`id.eq.${id},tenant_ref.eq.${id}`);
           }
+          if (resolvedDepositStatus !== undefined) {
+            await supabase
+              .from('tenants')
+              .update({ deposit_status: resolvedDepositStatus })
+              .or(`id.eq.${id},tenant_ref.eq.${id}`);
+          }
         }
       }
 
       if (Object.keys(leasePatch).length > 0) {
-        const { error: leaseUpdErr } = await supabase
-          .from('leases')
-          .update(leasePatch)
-          .or(`tenant_id.eq.${id},tenant_ref.eq.${id}`);
-        if (leaseUpdErr) {
-          const fallbackLease = { ...leasePatch };
-          delete fallbackLease.billing_anniversary_day;
-          delete fallbackLease.next_billing_date;
-          if (Object.keys(fallbackLease).length > 0) {
-            await supabase
-              .from('leases')
-              .update(fallbackLease)
-              .or(`tenant_id.eq.${id},tenant_ref.eq.${id}`);
+        if (existingLease) {
+          const { error: leaseUpdErr } = await supabase
+            .from('leases')
+            .update(leasePatch)
+            .eq('id', existingLease.id);
+          if (leaseUpdErr) {
+            const fallbackLease = { ...leasePatch };
+            delete fallbackLease.billing_anniversary_day;
+            delete fallbackLease.next_billing_date;
+            if (Object.keys(fallbackLease).length > 0) {
+              await supabase
+                .from('leases')
+                .update(fallbackLease)
+                .eq('id', existingLease.id);
+            }
           }
+        } else if (targetRow && resolvedDepositStatus !== undefined) {
+          await supabase.from('leases').insert({
+            lease_code: `LS-${String(targetRow.tenant_ref || 'TEN').replace('-', '')}-${Date.now().toString().slice(-4)}`,
+            tenant_id: targetRow.id,
+            tenant_ref: targetRow.tenant_ref,
+            unit_number: targetRow.unit_number || 'Unit 101',
+            unit_type: targetRow.unit_type || 'Deluxe',
+            property_name: targetRow.property_name || 'Main Property',
+            monthly_rent: Number(targetRow.monthly_rent || 0),
+            lease_start: getNairobiTodayYmd(),
+            lease_end: 'Active',
+            lease_notes: leasePatch.lease_notes,
+            is_active: String(targetRow.tenancy_status || '').toLowerCase() !== 'vacated',
+          });
         }
       }
 

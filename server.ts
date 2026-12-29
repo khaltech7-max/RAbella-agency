@@ -4438,9 +4438,7 @@ async function fetchFullDatabaseState(forceRefresh = false) {
     const rawTenantDepStatus = t.deposit_status ? String(t.deposit_status).trim() : "";
     const settlementDepStatus = embeddedSettlement?.depositStatus ? String(embeddedSettlement.depositStatus).trim() : "";
     const resolvedDepositStatus =
-      (isVacated && settlementDepStatus && (!rawTenantDepStatus || rawTenantDepStatus === "Held")
-        ? settlementDepStatus
-        : rawTenantDepStatus || settlementDepStatus) ||
+      (settlementDepStatus || rawTenantDepStatus) ||
       (isVacated
         ? Number(embeddedSettlement?.depositReturnedAmount || 0) > 0
           ? Number(embeddedSettlement?.depositDeductionAmount || 0) > 0
@@ -4467,13 +4465,13 @@ async function fetchFullDatabaseState(forceRefresh = false) {
       onTimeStreak: isVacated ? "Vacated" : (t.on_time_streak || "Active Lease"),
       securityDeposit: securityDepositNum,
       tenancyStatus: isVacated ? "Vacated" : "Active",
-      vacatedAt: t.vacated_at || embeddedSettlement?.vacatedAt || void 0,
+      vacatedAt: embeddedSettlement?.vacatedAt || t.vacated_at || void 0,
       depositStatus: resolvedDepositStatus,
-      depositReturnedAmount: Number(t.deposit_returned_amount ?? embeddedSettlement?.depositReturnedAmount ?? 0),
-      depositDeductionAmount: Number(t.deposit_deduction_amount ?? embeddedSettlement?.depositDeductionAmount ?? 0),
-      depositDamageNotes: t.deposit_damage_notes ?? embeddedSettlement?.depositDamageNotes ?? "",
-      depositSettledAt: t.deposit_settled_at || embeddedSettlement?.depositSettledAt || void 0,
-      depositSettledBy: t.deposit_settled_by || embeddedSettlement?.depositSettledBy || void 0,
+      depositReturnedAmount: Number(embeddedSettlement?.depositReturnedAmount ?? t.deposit_returned_amount ?? 0),
+      depositDeductionAmount: Number(embeddedSettlement?.depositDeductionAmount ?? t.deposit_deduction_amount ?? 0),
+      depositDamageNotes: embeddedSettlement?.depositDamageNotes ?? t.deposit_damage_notes ?? "",
+      depositSettledAt: embeddedSettlement?.depositSettledAt || t.deposit_settled_at || void 0,
+      depositSettledBy: embeddedSettlement?.depositSettledBy || t.deposit_settled_by || void 0,
       vehicleInfo: t.vehicle_info || "None",
       leaseId: lease.lease_code || `LS-${t.tenant_ref}`,
       leaseCreatedDate: lease.created_at ? formatShortDate(new Date(lease.created_at)) : formatShortDate(new Date(t.created_at)),
@@ -8631,6 +8629,7 @@ async function createApp() {
 
       const payStatus2 = initialPaymentStatus === "Paid" ? "Paid" : "Pending";
       const baseTenantInsertSupa = { property_id: propRow2.id, tenant_ref: "AUTO", full_name: cleanName, phone: String(phone || "Not provided").trim(), email: cleanEmail, dob: dob || formatShortDate(/* @__PURE__ */ new Date()), gender: gender || "Resident", nationality: nationality || "Kenyan", id_number: idNumber || `ID-${Date.now().toString().slice(-6)}`, tier: "Verified Tenant", on_time_streak: "Active Lease", security_deposit: depositNum, vehicle_info: vehicleInfo || "Registered Resident Vehicle", avatar_bg: "#D8F3E5" };
+      let depositColFallbackUsed = false;
       const [unitRes, utRes, existingActiveLeasesInUnitRes, tenantInsertRes, validConfirmerId] = await Promise.all([
         supabaseAdmin.from("units").select("*").eq("property_id", propRow2.id).ilike("unit_number", cleanUnitNumber).maybeSingle(),
         supabaseAdmin.from("unit_types").select("*").eq("property_id", propRow2.id).ilike("name", String(unitType || "Deluxe")).maybeSingle(),
@@ -8638,6 +8637,7 @@ async function createApp() {
         (async () => {
           let resIns = await supabaseAdmin.from("tenants").insert({ ...baseTenantInsertSupa, tenancy_status: "Active", deposit_status: resolvedDepositStatus }).select("*").single();
           if (resIns.error) {
+            depositColFallbackUsed = true;
             resIns = await supabaseAdmin.from("tenants").insert(baseTenantInsertSupa).select("*").single();
           }
           return resIns;
@@ -8694,7 +8694,11 @@ async function createApp() {
       nextYear2.setFullYear(nextYear2.getFullYear() + 1);
       const endStr2 = leaseEnd || formatShortDate(nextYear2);
       const resolvedUnitType = unitType || unitRow?.unit_type_name || "Deluxe";
-      const baseLeaseInsert2 = { lease_code: leaseCode2, tenant_id: newTenant2.id, tenant_ref: generatedRef2, unit_id: unitRow?.id || null, unit_number: cleanUnitNumber, unit_type: resolvedUnitType, property_name: propRow2.name, monthly_rent: rentNum, base_rent: base2, utility_package: util2, maintenance_fee: maint2, parking_fee: park2, occupants: occupants || "1 Adult", lease_duration: leaseDuration || "12 Months", lease_start: startStr2, lease_end: endStr2, lease_notes: leaseNotes || "Standard residential lease agreement.", perks: ["Resident portal access", "Assigned unit mailbox"], payment_method: paymentMethod || "M-Pesa / Bank Transfer", is_active: true };
+      const baseCleanNotes2 = leaseNotes || "Standard residential lease agreement.";
+      const persistedLeaseNotes2 = depositColFallbackUsed
+        ? `${baseCleanNotes2} [DEPOSIT_SETTLEMENT:${JSON.stringify({ depositStatus: resolvedDepositStatus })}]`
+        : baseCleanNotes2;
+      const baseLeaseInsert2 = { lease_code: leaseCode2, tenant_id: newTenant2.id, tenant_ref: generatedRef2, unit_id: unitRow?.id || null, unit_number: cleanUnitNumber, unit_type: resolvedUnitType, property_name: propRow2.name, monthly_rent: rentNum, base_rent: base2, utility_package: util2, maintenance_fee: maint2, parking_fee: park2, occupants: occupants || "1 Adult", lease_duration: leaseDuration || "12 Months", lease_start: startStr2, lease_end: endStr2, lease_notes: persistedLeaseNotes2, perks: ["Resident portal access", "Assigned unit mailbox"], payment_method: paymentMethod || "M-Pesa / Bank Transfer", is_active: true };
       let leaseRes2 = await supabaseAdmin.from("leases").insert({ ...baseLeaseInsert2, billing_anniversary_day: cycle0Supa.anniversaryDay, next_billing_date: nextBilling2 }).select("*").single();
       if (leaseRes2.error) {
         leaseRes2 = await supabaseAdmin.from("leases").insert(baseLeaseInsert2).select("*").single();
@@ -8835,13 +8839,41 @@ async function createApp() {
     cachedFullDatabaseStateExpiresAt = 0;
     return res.status(201).json(createdProfile);
   });
+  const mergeDepositSettlementIntoLeaseNotes = (
+    currentRawNotes: any,
+    settlementPatch: Record<string, any>,
+    replacementCleanNotes?: string
+  ): string => {
+    const raw = String(currentRawNotes || "Standard residential lease agreement.");
+    const prefix = "[DEPOSIT_SETTLEMENT:";
+    const idx = raw.indexOf(prefix);
+    let existingMeta: Record<string, any> = {};
+    let cleanNotes = raw;
+    if (idx !== -1) {
+      const endIdx = raw.indexOf("]", idx);
+      if (endIdx !== -1) {
+        try {
+          existingMeta = JSON.parse(raw.slice(idx + prefix.length, endIdx)) || {};
+        } catch {}
+        cleanNotes = (raw.slice(0, idx) + raw.slice(endIdx + 1)).trim();
+      }
+    }
+    const finalClean =
+      (replacementCleanNotes !== void 0 ? String(replacementCleanNotes).trim() : cleanNotes) ||
+      "Standard residential lease agreement.";
+    const mergedMeta = { ...existingMeta, ...settlementPatch };
+    if (Object.keys(mergedMeta).length === 0) return finalClean;
+    return `${finalClean} ${prefix}${JSON.stringify(mergedMeta)}]`;
+  };
+
   app.put("/api/tenants/:id", requireRole(["owner", "property_manager"]), async (req, res) => {
-    const { name, phone, email, dob, gender, nationality, idNumber, securityDeposit, depositStatus, vehicleInfo, propertyId, property, leaseNotes, unitNumber, unitType, monthlyRent, leaseStart, leaseEnd, leaseDuration, occupants, paymentMethod } = req.body;
+    const { name, phone, email, dob, gender, nationality, idNumber, securityDeposit, depositStatus, depositReturnedAmount, vehicleInfo, propertyId, property, leaseNotes, unitNumber, unitType, monthlyRent, leaseStart, leaseEnd, leaseDuration, occupants, paymentMethod } = req.body;
     const paramId = req.params.id;
     const hasPropertyChange = propertyId !== void 0 || property !== void 0;
     const hasUnitChange = unitNumber !== void 0;
     const hasUnitTypeChange = unitType !== void 0;
     const hasRentChange = monthlyRent !== void 0;
+    const hasDepositStatusChange = depositStatus !== void 0 || securityDeposit !== void 0;
     const cleanLeaseStartPatch = leaseStart !== void 0 && String(leaseStart).trim() ? String(leaseStart).trim() : void 0;
     const cleanLeaseEndPatch = leaseEnd !== void 0 && String(leaseEnd).trim() ? String(leaseEnd).trim() : void 0;
     const hasLeaseFieldUpdate =
@@ -8849,6 +8881,7 @@ async function createApp() {
       hasUnitChange ||
       hasUnitTypeChange ||
       hasRentChange ||
+      hasDepositStatusChange ||
       cleanLeaseStartPatch !== void 0 ||
       cleanLeaseEndPatch !== void 0 ||
       leaseDuration !== void 0 ||
@@ -8889,6 +8922,8 @@ async function createApp() {
           .from("leases")
           .select("*")
           .or(`tenant_id.eq.${t2.id},tenant_ref.eq.${t2.tenant_ref}`)
+          .order("created_at", { ascending: false })
+          .limit(1)
           .maybeSingle();
 
         const resolvedPropertyId = targetProp?.id ?? (hasPropertyChange && isValidUuid(propertyId) ? propertyId : t2.property_id);
@@ -8900,14 +8935,39 @@ async function createApp() {
         const updatedEmail = email !== void 0 ? String(email).trim().toLowerCase() : t2.email;
         const updatedDeposit = securityDeposit !== void 0 ? Math.max(0, Number(securityDeposit) || 0) : Number(t2.security_deposit || 0);
         const validDepositStatuses = ["Held", "Not Paid", "Returned", "Partially Returned", "Forfeited"];
+        let existingLeaseDepStatus = "";
+        if (existingLease?.lease_notes) {
+          const mIdx = String(existingLease.lease_notes).indexOf("[DEPOSIT_SETTLEMENT:");
+          if (mIdx !== -1) {
+            const mEnd = String(existingLease.lease_notes).indexOf("]", mIdx);
+            if (mEnd !== -1) {
+              try {
+                existingLeaseDepStatus = String(JSON.parse(String(existingLease.lease_notes).slice(mIdx + 20, mEnd))?.depositStatus || "");
+              } catch {}
+            }
+          }
+        }
+        const currentDepStatus = existingLeaseDepStatus || t2.deposit_status || (Number(t2.security_deposit || 0) > 0 ? "Held" : "Not Paid");
         const updatedDepositStatus =
           depositStatus && validDepositStatuses.includes(String(depositStatus))
             ? String(depositStatus)
-            : securityDeposit !== void 0 && (!t2.deposit_status || t2.deposit_status === "Held" || t2.deposit_status === "Not Paid")
+            : securityDeposit !== void 0 && (!currentDepStatus || currentDepStatus === "Held" || currentDepStatus === "Not Paid")
             ? updatedDeposit > 0
               ? "Held"
               : "Not Paid"
-            : t2.deposit_status || (updatedDeposit > 0 ? "Held" : "Not Paid");
+            : currentDepStatus;
+
+        let nextReturnedAmtSupa: number | undefined;
+        if (depositReturnedAmount !== void 0) {
+          nextReturnedAmtSupa = Math.max(0, Number(depositReturnedAmount) || 0);
+        } else if (depositStatus !== void 0) {
+          if (updatedDepositStatus === "Held" || updatedDepositStatus === "Not Paid" || updatedDepositStatus === "Forfeited") {
+            nextReturnedAmtSupa = 0;
+          } else if (updatedDepositStatus === "Returned") {
+            nextReturnedAmtSupa = Math.max(0, updatedDeposit - Number(t2.deposit_deduction_amount || 0));
+          }
+        }
+
         const newRent = hasRentChange ? Number(monthlyRent) : Number(existingLease?.monthly_rent || t2.monthly_rent || 0);
         const resolvedUnitNumber = hasUnitChange ? String(unitNumber).trim() : existingLease?.unit_number || t2.unit_number || "Unit 101";
         const resolvedUnitType = hasUnitTypeChange ? unitType : existingLease?.unit_type ?? t2.unit_type ?? "Deluxe";
@@ -8930,8 +8990,11 @@ async function createApp() {
         if (hasUnitChange) extendedTenantPatch.unit_number = resolvedUnitNumber;
         if (hasUnitTypeChange) extendedTenantPatch.unit_type = resolvedUnitType;
         if (hasRentChange) extendedTenantPatch.monthly_rent = newRent;
-        if (depositStatus !== void 0 || securityDeposit !== void 0) {
+        if (hasDepositStatusChange) {
           extendedTenantPatch.deposit_status = updatedDepositStatus;
+          if (nextReturnedAmtSupa !== void 0) {
+            extendedTenantPatch.deposit_returned_amount = nextReturnedAmtSupa;
+          }
         }
 
         // Recalculate billing anniversary metadata ONLY if leaseStart was explicitly edited
@@ -8956,12 +9019,27 @@ async function createApp() {
 
         if (Object.keys(extendedTenantPatch).length > 0) {
           let { error: tUpdErr } = await supabaseAdmin.from("tenants").update(extendedTenantPatch).eq("id", t2.id);
-          if (tUpdErr && Object.keys(baseTenantPatch).length > 0) {
-            const retryBase = await supabaseAdmin.from("tenants").update(baseTenantPatch).eq("id", t2.id);
-            tUpdErr = retryBase.error;
-          }
           if (tUpdErr) {
-            return res.status(400).json({ error: tUpdErr.message });
+            if (Object.keys(baseTenantPatch).length > 0) {
+              const retryBase = await supabaseAdmin.from("tenants").update(baseTenantPatch).eq("id", t2.id);
+              tUpdErr = retryBase.error;
+            } else {
+              tUpdErr = null;
+            }
+            if (tUpdErr) {
+              return res.status(400).json({ error: tUpdErr.message });
+            }
+            // Retry deposit columns independently so missing unrelated columns (like next_billing_date/property_name) never block deposit_status
+            if (hasDepositStatusChange) {
+              const depPatch: Record<string, any> = {
+                deposit_status: updatedDepositStatus,
+                ...(nextReturnedAmtSupa !== void 0 ? { deposit_returned_amount: nextReturnedAmtSupa } : {}),
+              };
+              const { error: depErr1 } = await supabaseAdmin.from("tenants").update(depPatch).eq("id", t2.id);
+              if (depErr1 && nextReturnedAmtSupa !== void 0) {
+                await supabaseAdmin.from("tenants").update({ deposit_status: updatedDepositStatus }).eq("id", t2.id);
+              }
+            }
           }
         }
 
@@ -9011,44 +9089,74 @@ async function createApp() {
           }
         }
 
-        // Update lease record ONLY with lease fields that were explicitly provided.
-        // Never overwrite rent_payments (due_date, billing periods, amount_due, amount_paid, or historical records).
-        const leaseUpdatePromise =
-          existingLease && hasLeaseFieldUpdate
-            ? (async () => {
-                const baseLeasePatch: Record<string, any> = {};
-                if (resolvedUnitId && resolvedUnitId !== existingLease.unit_id) baseLeasePatch.unit_id = resolvedUnitId;
-                if (hasUnitChange) baseLeasePatch.unit_number = resolvedUnitNumber;
-                if (hasUnitTypeChange) baseLeasePatch.unit_type = resolvedUnitType;
-                if (hasPropertyChange) baseLeasePatch.property_name = resolvedPropertyName;
-                if (hasRentChange) {
-                  const base = Math.round(newRent * 0.88);
-                  const util = Math.round(newRent * 0.06);
-                  const maint = Math.round(newRent * 0.04);
-                  const park = Math.max(0, newRent - base - util - maint);
-                  baseLeasePatch.monthly_rent = newRent;
-                  baseLeasePatch.base_rent = base;
-                  baseLeasePatch.utility_package = util;
-                  baseLeasePatch.maintenance_fee = maint;
-                  baseLeasePatch.parking_fee = park;
-                }
-                if (cleanLeaseStartPatch !== void 0) baseLeasePatch.lease_start = cleanLeaseStartPatch;
-                if (cleanLeaseEndPatch !== void 0) baseLeasePatch.lease_end = cleanLeaseEndPatch;
-                if (leaseNotes !== void 0) baseLeasePatch.lease_notes = leaseNotes;
-                if (leaseDuration !== void 0) baseLeasePatch.lease_duration = leaseDuration;
-                if (occupants !== void 0) baseLeasePatch.occupants = occupants;
-                if (paymentMethod !== void 0) baseLeasePatch.payment_method = paymentMethod;
+        const syncedLeaseNotesSupa =
+          hasDepositStatusChange || leaseNotes !== void 0
+            ? mergeDepositSettlementIntoLeaseNotes(
+                existingLease?.lease_notes,
+                hasDepositStatusChange
+                  ? {
+                      depositStatus: updatedDepositStatus,
+                      ...(nextReturnedAmtSupa !== void 0 ? { depositReturnedAmount: nextReturnedAmtSupa } : {}),
+                    }
+                  : {},
+                leaseNotes !== void 0 ? String(leaseNotes) : void 0
+              )
+            : void 0;
 
-                if (Object.keys(baseLeasePatch).length > 0) {
-                  const extLeasePatch: Record<string, any> = {
-                    ...baseLeasePatch,
-                    ...(anniversaryDayUpd !== void 0 ? { billing_anniversary_day: anniversaryDayUpd } : {}),
-                    ...(nextBillUpd ? { next_billing_date: nextBillUpd } : {}),
-                  };
-                  const { error: lErr } = await supabaseAdmin.from("leases").update(extLeasePatch).eq("id", existingLease.id);
-                  if (lErr) {
-                    await supabaseAdmin.from("leases").update(baseLeasePatch).eq("id", existingLease.id);
+        // Update lease record ONLY with lease fields that were explicitly provided, and ALWAYS mirror depositStatus into leases.lease_notes
+        const leaseUpdatePromise =
+          hasLeaseFieldUpdate
+            ? (async () => {
+                if (existingLease) {
+                  const baseLeasePatch: Record<string, any> = {};
+                  if (resolvedUnitId && resolvedUnitId !== existingLease.unit_id) baseLeasePatch.unit_id = resolvedUnitId;
+                  if (hasUnitChange) baseLeasePatch.unit_number = resolvedUnitNumber;
+                  if (hasUnitTypeChange) baseLeasePatch.unit_type = resolvedUnitType;
+                  if (hasPropertyChange) baseLeasePatch.property_name = resolvedPropertyName;
+                  if (hasRentChange) {
+                    const base = Math.round(newRent * 0.88);
+                    const util = Math.round(newRent * 0.06);
+                    const maint = Math.round(newRent * 0.04);
+                    const park = Math.max(0, newRent - base - util - maint);
+                    baseLeasePatch.monthly_rent = newRent;
+                    baseLeasePatch.base_rent = base;
+                    baseLeasePatch.utility_package = util;
+                    baseLeasePatch.maintenance_fee = maint;
+                    baseLeasePatch.parking_fee = park;
                   }
+                  if (cleanLeaseStartPatch !== void 0) baseLeasePatch.lease_start = cleanLeaseStartPatch;
+                  if (cleanLeaseEndPatch !== void 0) baseLeasePatch.lease_end = cleanLeaseEndPatch;
+                  if (syncedLeaseNotesSupa !== void 0) baseLeasePatch.lease_notes = syncedLeaseNotesSupa;
+                  if (leaseDuration !== void 0) baseLeasePatch.lease_duration = leaseDuration;
+                  if (occupants !== void 0) baseLeasePatch.occupants = occupants;
+                  if (paymentMethod !== void 0) baseLeasePatch.payment_method = paymentMethod;
+
+                  if (Object.keys(baseLeasePatch).length > 0) {
+                    const extLeasePatch: Record<string, any> = {
+                      ...baseLeasePatch,
+                      ...(anniversaryDayUpd !== void 0 ? { billing_anniversary_day: anniversaryDayUpd } : {}),
+                      ...(nextBillUpd ? { next_billing_date: nextBillUpd } : {}),
+                    };
+                    const { error: lErr } = await supabaseAdmin.from("leases").update(extLeasePatch).eq("id", existingLease.id);
+                    if (lErr) {
+                      await supabaseAdmin.from("leases").update(baseLeasePatch).eq("id", existingLease.id);
+                    }
+                  }
+                } else if (hasDepositStatusChange) {
+                  await supabaseAdmin.from("leases").insert({
+                    lease_code: `LS-${String(t2.tenant_ref || "TEN").replace("-", "")}-${Date.now().toString().slice(-4)}`,
+                    tenant_id: t2.id,
+                    tenant_ref: t2.tenant_ref,
+                    unit_id: resolvedUnitId || null,
+                    unit_number: resolvedUnitNumber,
+                    unit_type: resolvedUnitType,
+                    property_name: resolvedPropertyName,
+                    monthly_rent: newRent,
+                    lease_start: cleanLeaseStartPatch || getNairobiDateString(),
+                    lease_end: cleanLeaseEndPatch || "Active",
+                    lease_notes: syncedLeaseNotesSupa || mergeDepositSettlementIntoLeaseNotes("", { depositStatus: updatedDepositStatus }),
+                    is_active: String(t2.tenancy_status || "").toLowerCase() !== "vacated",
+                  });
                 }
               })()
             : Promise.resolve();
@@ -9067,8 +9175,9 @@ async function createApp() {
                        unit_type = COALESCE($6, unit_type),
                        monthly_rent = COALESCE($7, monthly_rent),
                        security_deposit = COALESCE($8, security_deposit),
-                       deposit_status = COALESCE($9, deposit_status)
-                   WHERE id = $10 OR UPPER(tenant_ref) = UPPER($11);`,
+                       deposit_status = COALESCE($9, deposit_status),
+                       deposit_returned_amount = COALESCE($10, deposit_returned_amount)
+                   WHERE id = $11 OR UPPER(tenant_ref) = UPPER($12);`,
                   [
                     name !== void 0 ? updatedFullName : null,
                     phone !== void 0 ? updatedPhone : null,
@@ -9078,7 +9187,8 @@ async function createApp() {
                     hasUnitTypeChange ? resolvedUnitType : null,
                     hasRentChange ? newRent : null,
                     securityDeposit !== void 0 ? updatedDeposit : null,
-                    depositStatus !== void 0 || securityDeposit !== void 0 ? updatedDepositStatus : null,
+                    hasDepositStatusChange ? updatedDepositStatus : null,
+                    nextReturnedAmtSupa !== void 0 ? nextReturnedAmtSupa : null,
                     t2.id,
                     t2.tenant_ref,
                   ]
@@ -9111,7 +9221,7 @@ async function createApp() {
                     cleanLeaseEndPatch ?? null,
                     leaseDuration ?? null,
                     occupants ?? null,
-                    leaseNotes ?? null,
+                    syncedLeaseNotesSupa ?? null,
                     paymentMethod ?? null,
                     anniversaryDayUpd ?? null,
                     nextBillUpd ?? null,
@@ -9130,7 +9240,7 @@ async function createApp() {
           (item) => item.id === t2.id || item.tenantRef.toUpperCase() === String(t2.tenant_ref).toUpperCase()
         );
         void logActivity("lease", `Tenant Profile Updated (${t2.tenant_ref})`, `${updatedFullName} (${t2.tenant_ref}) updated in Supabase.`, req.currentUser?.fullName || "Manager", t2.tenant_ref, "mint");
-        return res.json(updatedProfile || { id: t2.id, tenantRef: t2.tenant_ref, name: updatedFullName });
+        return res.json(updatedProfile || { id: t2.id, tenantRef: t2.tenant_ref, name: updatedFullName, depositStatus: updatedDepositStatus });
       }
     }
 
@@ -9139,6 +9249,10 @@ async function createApp() {
       return res.status(404).json({ error: "Tenant not found." });
     }
     const t = findRes.rows[0];
+    const existingLeasePgRes = await pg
+      .query(`SELECT * FROM public.leases WHERE tenant_id = $1 OR UPPER(tenant_ref) = UPPER($2) ORDER BY created_at DESC LIMIT 1;`, [t.id, t.tenant_ref])
+      .catch(() => ({ rows: [] }));
+    const existingLeasePg = existingLeasePgRes.rows?.[0] || null;
     const validDepositStatuses = ["Held", "Not Paid", "Returned", "Partially Returned", "Forfeited"];
     const nextDepositNum = securityDeposit !== void 0 ? Math.max(0, Number(securityDeposit) || 0) : Number(t.security_deposit || 0);
     const nextDepositStatus =
@@ -9149,6 +9263,16 @@ async function createApp() {
           ? "Held"
           : "Not Paid"
         : null;
+    let nextReturnedAmtPg: number | null = null;
+    if (depositReturnedAmount !== void 0) {
+      nextReturnedAmtPg = Math.max(0, Number(depositReturnedAmount) || 0);
+    } else if (nextDepositStatus) {
+      if (nextDepositStatus === "Held" || nextDepositStatus === "Not Paid" || nextDepositStatus === "Forfeited") {
+        nextReturnedAmtPg = 0;
+      } else if (nextDepositStatus === "Returned") {
+        nextReturnedAmtPg = Math.max(0, nextDepositNum - Number(t.deposit_deduction_amount || 0));
+      }
+    }
 
     let resolvedPropIdPg: string | null = null;
     let resolvedPropNamePg: string | null = null;
@@ -9192,15 +9316,16 @@ async function createApp() {
              id_number = COALESCE($7, id_number),
              security_deposit = COALESCE($8, security_deposit),
              deposit_status = COALESCE($9, deposit_status),
-             vehicle_info = COALESCE($10, vehicle_info),
-             property_id = COALESCE($11, property_id),
-             property_name = COALESCE($12, property_name),
-             unit_number = COALESCE($13, unit_number),
-             unit_type = COALESCE($14, unit_type),
-             monthly_rent = COALESCE($15, monthly_rent),
-             billing_anniversary_day = COALESCE($16, billing_anniversary_day),
-             next_billing_date = COALESCE($17, next_billing_date)
-         WHERE id = $18;`,
+             deposit_returned_amount = COALESCE($10, deposit_returned_amount),
+             vehicle_info = COALESCE($11, vehicle_info),
+             property_id = COALESCE($12, property_id),
+             property_name = COALESCE($13, property_name),
+             unit_number = COALESCE($14, unit_number),
+             unit_type = COALESCE($15, unit_type),
+             monthly_rent = COALESCE($16, monthly_rent),
+             billing_anniversary_day = COALESCE($17, billing_anniversary_day),
+             next_billing_date = COALESCE($18, next_billing_date)
+         WHERE id = $19;`,
         [
           name !== void 0 ? String(name).trim() : null,
           phone !== void 0 ? String(phone).trim() : null,
@@ -9211,6 +9336,7 @@ async function createApp() {
           idNumber ?? null,
           securityDeposit !== void 0 ? nextDepositNum : null,
           nextDepositStatus,
+          nextReturnedAmtPg,
           vehicleInfo ?? null,
           resolvedPropIdPg,
           resolvedPropNamePg,
@@ -9233,8 +9359,9 @@ async function createApp() {
                nationality = COALESCE($6, nationality),
                id_number = COALESCE($7, id_number),
                security_deposit = COALESCE($8, security_deposit),
-               vehicle_info = COALESCE($9, vehicle_info)
-           WHERE id = $10;`,
+               deposit_status = COALESCE($9, deposit_status),
+               vehicle_info = COALESCE($10, vehicle_info)
+           WHERE id = $11;`,
           [
             name !== void 0 ? String(name).trim() : null,
             phone !== void 0 ? String(phone).trim() : null,
@@ -9244,11 +9371,52 @@ async function createApp() {
             nationality ?? null,
             idNumber ?? null,
             securityDeposit !== void 0 ? nextDepositNum : null,
+            nextDepositStatus,
             vehicleInfo ?? null,
             t.id,
           ]
-        );
+        ).catch(async () => {
+          await pg.query(
+            `UPDATE public.tenants
+             SET full_name = COALESCE($1, full_name),
+                 phone = COALESCE($2, phone),
+                 email = COALESCE($3, email),
+                 dob = COALESCE($4, dob),
+                 gender = COALESCE($5, gender),
+                 nationality = COALESCE($6, nationality),
+                 id_number = COALESCE($7, id_number),
+                 security_deposit = COALESCE($8, security_deposit),
+                 vehicle_info = COALESCE($9, vehicle_info)
+             WHERE id = $10;`,
+            [
+              name !== void 0 ? String(name).trim() : null,
+              phone !== void 0 ? String(phone).trim() : null,
+              email !== void 0 ? String(email).trim().toLowerCase() : null,
+              dob ?? null,
+              gender ?? null,
+              nationality ?? null,
+              idNumber ?? null,
+              securityDeposit !== void 0 ? nextDepositNum : null,
+              vehicleInfo ?? null,
+              t.id,
+            ]
+          );
+        });
       });
+
+    const syncedLeaseNotesPg =
+      nextDepositStatus || leaseNotes !== void 0
+        ? mergeDepositSettlementIntoLeaseNotes(
+            existingLeasePg?.lease_notes,
+            nextDepositStatus
+              ? {
+                  depositStatus: nextDepositStatus,
+                  ...(nextReturnedAmtPg !== null ? { depositReturnedAmount: nextReturnedAmtPg } : {}),
+                }
+              : {},
+            leaseNotes !== void 0 ? String(leaseNotes) : void 0
+          )
+        : null;
 
     if (hasLeaseFieldUpdate) {
       await pg
@@ -9268,7 +9436,7 @@ async function createApp() {
                next_billing_date = COALESCE($12, next_billing_date)
            WHERE tenant_id = $13 OR UPPER(tenant_ref) = UPPER($14);`,
           [
-            leaseNotes ?? null,
+            syncedLeaseNotesPg,
             resolvedPropNamePg,
             hasUnitChange ? String(unitNumber).trim() : null,
             hasUnitTypeChange ? unitType : null,
@@ -9298,7 +9466,7 @@ async function createApp() {
                  lease_end = COALESCE($9, lease_end)
              WHERE tenant_id = $10 OR UPPER(tenant_ref) = UPPER($11);`,
             [
-              leaseNotes ?? null,
+              syncedLeaseNotesPg,
               resolvedPropNamePg,
               hasUnitChange ? String(unitNumber).trim() : null,
               hasUnitTypeChange ? unitType : null,
